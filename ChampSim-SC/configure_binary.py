@@ -38,6 +38,9 @@ LEGACY_OPTIONS = {
     "--stlb_oracle": "simulator.stlb_oracle",
     "--lamp": "simulator.lamp",
     "--stlb": "simulator.stlb",
+    "--realistic_ptw": "simulator.realistic_ptw",
+    "--enable_realistic_ptw": "simulator.realistic_ptw",
+    "--disable_realistic_ptw": "simulator.realistic_ptw",
     "--ptw_start_level": "simulator.ptw_start_level",
     "--flush_on_end": "simulator.flush_on_end",
     "--asap": "simulator.asap", "-asap": "simulator.asap",
@@ -318,6 +321,17 @@ def configure(c: configparser.ConfigParser, config_path: Path) -> list[str]:
     if ptw_start_level not in ptw_start_levels:
         raise ValueError("simulator.ptw_start_level must be l1 or l2")
     replace_define("inc/cache.h", "PTW_START_LEVEL", ptw_start_levels[ptw_start_level])
+
+    realistic_ptw_val = "0"
+    if c.has_option("simulator", "realistic_ptw"):
+        r_val = get("simulator", "realistic_ptw").lower()
+        if r_val in {"1", "true", "yes", "on"}:
+            realistic_ptw_val = "1"
+        elif r_val in {"0", "false", "no", "off"}:
+            realistic_ptw_val = "0"
+        else:
+            raise ValueError("simulator.realistic_ptw must be 0 or 1")
+    replace_define("inc/cache.h", "DEFAULT_REALISTIC_PTW", realistic_ptw_val)
 
     cache_macros = {
         "STLB_SET": "stlb_sets", "STLB_WAY": "stlb_assoc", "STLB_LATENCY": "stlb_latency",

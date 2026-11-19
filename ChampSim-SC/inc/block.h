@@ -5,6 +5,12 @@
 #include "instruction.h"
 #include "set.h"
 
+// Translation packet sub-types (PACKET::trans_sub_type)
+#define TRANS_SUBTYPE_NONE 0 // Ordinary demand / prefetch / writeback packet
+#define TRANS_SUBTYPE_PTW  1 // Page-table-walk level fetch (realistic queue-based PTW mode)
+#define TRANS_SUBTYPE_LAMP 2 // LAMP leaf-PTE probe (realistic queue-based PTW mode)
+#define NUM_TRANS_SUBTYPES 3
+
 // CACHE BLOCK
 class BLOCK {
 	public:
@@ -160,11 +166,24 @@ class PACKET {
 			 // LAMP (Leaf-PTE Accelerated Memory Pathfinder) Packet Fields
 			 // -----------------------------------------------------------------
 			 uint64_t trans_id;       // Shared 64-bit transaction ID synchronizing LAMP and PTW paths
+			 std::vector<uint64_t> merged_trans_ids; // Coalesced translation transaction IDs
 			 uint8_t  is_lamp,        // 1 if this memory packet belongs to the speculative LAMP path
 				  is_losing_path, // 1 if this packet belongs to the losing path marked for cancellation
 				  canceled;       // 1 if this packet has been officially aborted prior to servicing
 
+			 // -----------------------------------------------------------------
+			 // Realistic (queue-based) PTW Packet Fields
+			 // -----------------------------------------------------------------
+			 // trans_sub_type: TRANS_SUBTYPE_NONE (0) for ordinary packets, TRANS_SUBTYPE_PTW (1)
+			 // for a page-table-walk level fetch, TRANS_SUBTYPE_LAMP (2) for a LAMP leaf-PTE probe.
+			 // Translation packets keep packet.type == LOAD (replacement/prefetcher code paths are
+			 // unchanged) but are accounted in the TRANSLATION stats bucket with their sub-type.
+			 uint8_t  trans_sub_type,
+				  lamp_no_dram;   // 1: LAMP probe stops at LLC and never allocates an MSHR / issues DRAM reads
+
 			 PACKET() {
+				 trans_sub_type = 0;       // Realistic PTW: default = ordinary (non-translation) packet
+				 lamp_no_dram = 0;         // Realistic PTW: default = may go to DRAM
 				 trans_id = 0;             // LAMP: Default 0 (not bound to a parallel translation transaction)
 				 is_lamp = 0;              // LAMP: Default 0 (conventional packet, not a speculative LAMP probe)
 				 is_losing_path = 0;       // LAMP: Default 0 (not flagged as a losing-path request)

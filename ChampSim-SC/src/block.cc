@@ -62,7 +62,7 @@ int PACKET_QUEUE::check_queue(PACKET *packet)
                 }
             }
             else {
-                if (entry[i].address == packet->address && entry[i].traffic_only == packet->traffic_only) {
+                if (entry[i].address == packet->address && entry[i].traffic_only == packet->traffic_only && entry[i].lamp_no_dram == packet->lamp_no_dram) {
                     DP (if (warmup_complete[packet->cpu]) {
                     cout << "[" << NAME << "] " << __func__ << " cpu: " << packet->cpu << " instr_id: " << packet->instr_id << " same address: " << hex << packet->address;
                     cout << " full_addr: " << packet->full_addr << dec << " by instr_id: " << entry[i].instr_id << " index: " << i;
@@ -84,7 +84,7 @@ int PACKET_QUEUE::check_queue(PACKET *packet)
                 }
             }
             else {
-                if (entry[i].address == packet->address && entry[i].traffic_only == packet->traffic_only) {
+                if (entry[i].address == packet->address && entry[i].traffic_only == packet->traffic_only && entry[i].lamp_no_dram == packet->lamp_no_dram) {
                     DP (if (warmup_complete[packet->cpu]) {
                     cout << "[" << NAME << "] " << __func__ << " cpu: " << packet->cpu << " instr_id: " << packet->instr_id << " same address: " << hex << packet->address;
                     cout << " full_addr: " << packet->full_addr << dec << " by instr_id: " << entry[i].instr_id << " index: " << i;
@@ -104,7 +104,7 @@ int PACKET_QUEUE::check_queue(PACKET *packet)
                 }
             }
             else {
-                if (entry[i].address == packet->address && entry[i].traffic_only == packet->traffic_only) {
+                if (entry[i].address == packet->address && entry[i].traffic_only == packet->traffic_only && entry[i].lamp_no_dram == packet->lamp_no_dram) {
                     DP (if (warmup_complete[packet->cpu]) {
                     cout << "[" << NAME << "] " << __func__ << " cpu: " << packet->cpu << " instr_id: " << packet->instr_id << " same address: " << hex << packet->address;
                     cout << " full_addr: " << packet->full_addr << dec << " by instr_id: " << entry[i].instr_id << " index: " << i;

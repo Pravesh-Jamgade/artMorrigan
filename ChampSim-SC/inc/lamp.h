@@ -19,6 +19,11 @@ class CACHE;
 extern uint8_t knob_lamp;
 // knob_stlb: 1 = STLB enabled (LAMP races on STLB miss); 0 = STLB disabled (LAMP races on L1 ITLB/DTLB miss)
 extern uint8_t knob_stlb;
+// knob_realistic_ptw: 1 = realistic queue-based PTW mode; 0 = direct lookup PTW mode
+extern uint8_t knob_realistic_ptw;
+// knob_debug_ptw: 1 = print verbose packet-level tracing for realistic PTW & LAMP packets
+extern uint8_t knob_debug_ptw;
+extern uint8_t knob_debug_cache;
 
 // -----------------------------------------------------------------------------
 // Translation Outcome Enumerations
@@ -99,6 +104,21 @@ struct TranslationTransaction {
     bool lamp_canceled = false;  // Set to true when LAMP lookup is aborted
     bool mshr_released = false;  // Ensures TLB miss MSHR is released exactly once
     bool tlb_filled = false;     // Ensures TLB cache array is filled exactly once (invariant == 0 duplicate)
+
+    // Realistic queue-based PTW fields
+    uint64_t level_addrs[10] = {0}; // Level physical addresses: 0 = Leaf, up to walk_depth - 1
+    int      walk_depth = 4;        // Dynamically adjusted walk depth based on page size
+    int      current_ptw_lvl = -1;  // Current level being walked (walk_depth - 1 down to 0)
+    int      ptw_start_lvl = -1;    // Starting level after PWC check
+    bool     ptw_pkt_inflight = false;
+    bool     lamp_pkt_inflight = false;
+    uint64_t ptw_next_issue_cycle = 0;
+    uint64_t lamp_next_issue_cycle = 0;
+    bool     ptw_needs_issue = false;
+    bool     lamp_needs_issue = false;
+    uint8_t  winner_hit_where = 0;
+    uint8_t  is_non_compulsory = 0;
+    uint64_t pa = 0;
 };
 
 // -----------------------------------------------------------------------------
@@ -300,6 +320,17 @@ public:
     // Translation dispatch & competition
     TranslationTransaction* start_transaction(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t vpn,
                                              uint64_t ip, uint8_t type, bool is_instruction, uint8_t req_tlb);
+
+    // Realistic queue-based PTW methods
+    void start_realistic_walk(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t vpn,
+                             uint64_t ip, uint8_t type, bool is_instruction, uint8_t req_tlb);
+    void operate_ptw(uint32_t cpu);
+    void on_translation_packet_return(PACKET *packet, uint8_t cache_type, uint8_t hit_where);
+    void on_lamp_miss(uint32_t cpu, uint64_t trans_id);
+    void complete_realistic_transaction(TranslationTransaction *tx, TransWinner winner);
+    void wake_tlb_mshr(TranslationTransaction *tx);
+    void cancel_path_requests(uint32_t cpu, uint64_t trans_id, uint8_t sub_type_to_cancel);
+    uint32_t get_active_trans_count(uint32_t cpu) const;
 
     // Miss-to-completion tracking for loads and instruction fetch
     void record_translation_miss_start(uint32_t cpu, uint64_t instr_id, bool is_instruction, uint64_t cycle);

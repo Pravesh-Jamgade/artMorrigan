@@ -86,6 +86,10 @@ void write_csv_stats()
 			write_csv_vector(csv, prefix + level->NAME + "_accesses_by_type", access_type_labels, level->roi_access[cpu]);
 			write_csv_vector(csv, prefix + level->NAME + "_hits_by_type", access_type_labels, level->roi_hit[cpu]);
 			write_csv_vector(csv, prefix + level->NAME + "_misses_by_type", access_type_labels, level->roi_miss[cpu]);
+			const vector<string> trans_subtype_labels{"none", "ptw", "lamp"};
+			write_csv_vector(csv, prefix + level->NAME + "_trans_accesses_by_subtype", trans_subtype_labels, level->roi_trans_access[cpu]);
+			write_csv_vector(csv, prefix + level->NAME + "_trans_hits_by_subtype", trans_subtype_labels, level->roi_trans_hit[cpu]);
+			write_csv_vector(csv, prefix + level->NAME + "_trans_misses_by_subtype", trans_subtype_labels, level->roi_trans_miss[cpu]);
 			if (level->cache_type != IS_LLC)
 				write_csv_vector(csv, prefix + level->NAME + "_rrc", rrc_labels, level->rrc);
 		}
@@ -418,6 +422,11 @@ void record_roi_stats(uint32_t cpu, CACHE *cache)
 		cache->roi_hit[cpu][i] = cache->sim_hit[cpu][i];
 		cache->roi_miss[cpu][i] = cache->sim_miss[cpu][i];
 	}
+	for (uint32_t i=0; i<NUM_TRANS_SUBTYPES; i++) {
+		cache->roi_trans_access[cpu][i] = cache->sim_trans_access[cpu][i];
+		cache->roi_trans_hit[cpu][i] = cache->sim_trans_hit[cpu][i];
+		cache->roi_trans_miss[cpu][i] = cache->sim_trans_miss[cpu][i];
+	}
 }
 
 void print_roi_stats(uint32_t cpu, CACHE *cache)
@@ -447,6 +456,12 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 
 	cout << cache->NAME;
 	cout << " TRANSLATION ACCESS: " << setw(8) << cache->roi_access[cpu][4] << "  HIT: " << setw(10) << cache->roi_hit[cpu][4] << "  MISS: " << setw(10) << cache->roi_miss[cpu][4] << endl;
+	if (cache->roi_trans_access[cpu][TRANS_SUBTYPE_PTW] > 0 || cache->roi_trans_access[cpu][TRANS_SUBTYPE_LAMP] > 0) {
+		cout << cache->NAME;
+		cout << "   PTW       ACCESS: " << setw(8) << cache->roi_trans_access[cpu][TRANS_SUBTYPE_PTW] << "  HIT: " << setw(10) << cache->roi_trans_hit[cpu][TRANS_SUBTYPE_PTW] << "  MISS: " << setw(10) << cache->roi_trans_miss[cpu][TRANS_SUBTYPE_PTW] << endl;
+		cout << cache->NAME;
+		cout << "   LAMP      ACCESS: " << setw(8) << cache->roi_trans_access[cpu][TRANS_SUBTYPE_LAMP] << "  HIT: " << setw(10) << cache->roi_trans_hit[cpu][TRANS_SUBTYPE_LAMP] << "  MISS: " << setw(10) << cache->roi_trans_miss[cpu][TRANS_SUBTYPE_LAMP] << endl;
+	}
 
 	cout << cache->NAME;
 	cout << " PREFETCH  REQUESTED: " << setw(10) << cache->pf_requested << "  ISSUED: " << setw(10) << cache->pf_issued;
@@ -576,6 +591,12 @@ void print_sim_stats(uint32_t cpu, CACHE *cache)
 
 	cout << cache->NAME;
 	cout << " TRANSLATION ACCESS: " << setw(8) << cache->sim_access[cpu][4] << "  HIT: " << setw(10) << cache->sim_hit[cpu][4] << "  MISS: " << setw(10) << cache->sim_miss[cpu][4] << endl;
+	if (cache->sim_trans_access[cpu][TRANS_SUBTYPE_PTW] > 0 || cache->sim_trans_access[cpu][TRANS_SUBTYPE_LAMP] > 0) {
+		cout << cache->NAME;
+		cout << "   PTW       ACCESS: " << setw(8) << cache->sim_trans_access[cpu][TRANS_SUBTYPE_PTW] << "  HIT: " << setw(10) << cache->sim_trans_hit[cpu][TRANS_SUBTYPE_PTW] << "  MISS: " << setw(10) << cache->sim_trans_miss[cpu][TRANS_SUBTYPE_PTW] << endl;
+		cout << cache->NAME;
+		cout << "   LAMP      ACCESS: " << setw(8) << cache->sim_trans_access[cpu][TRANS_SUBTYPE_LAMP] << "  HIT: " << setw(10) << cache->sim_trans_hit[cpu][TRANS_SUBTYPE_LAMP] << "  MISS: " << setw(10) << cache->sim_trans_miss[cpu][TRANS_SUBTYPE_LAMP] << endl;
+	}
 }
 
 void print_branch_stats()
@@ -642,6 +663,14 @@ void reset_cache_stats(uint32_t cpu, CACHE *cache)
 		cache->sim_access[cpu][i] = 0;
 		cache->sim_hit[cpu][i] = 0;
 		cache->sim_miss[cpu][i] = 0;
+	}
+	for (uint32_t i=0; i<NUM_TRANS_SUBTYPES; i++) {
+		cache->sim_trans_access[cpu][i] = 0;
+		cache->sim_trans_hit[cpu][i] = 0;
+		cache->sim_trans_miss[cpu][i] = 0;
+		cache->roi_trans_access[cpu][i] = 0;
+		cache->roi_trans_hit[cpu][i] = 0;
+		cache->roi_trans_miss[cpu][i] = 0;
 	}
 
 	cache->total_miss_latency = 0;
@@ -889,9 +918,173 @@ void print_deadlock(uint32_t i)
 	assert(0);
 }
 
+void dump_packet(const string &q_name, uint32_t slot, const PACKET &pkt, uint64_t current_cycle)
+{
+	cout << "  [" << q_name << " slot " << slot << "]"
+	     << " instr_id: " << pkt.instr_id
+	     << " | type: " << get_packet_type_name(pkt)
+	     << " (" << (int)pkt.type << ")"
+	     << " | addr: 0x" << hex << (pkt.address << LOG2_BLOCK_SIZE)
+	     << " | full_addr: 0x" << (pkt.full_addr ? pkt.full_addr : (pkt.address << LOG2_BLOCK_SIZE))
+	     << " | ip: 0x" << pkt.ip << dec
+	     << " | cpu: " << pkt.cpu
+	     << " | enq: " << pkt.cycle_enqueued
+	     << " | event: " << pkt.event_cycle;
+	if (pkt.event_cycle != 0) {
+		int64_t delta = (int64_t)current_cycle - (int64_t)pkt.event_cycle;
+		cout << " (age: " << delta << " cyc)";
+	}
+	cout << " | fill_lvl: " << pkt.fill_level
+	     << " | ret: " << (pkt.returned == 1 ? "INFLIGHT" : (pkt.returned == 2 ? "COMPLETED" : to_string((int)pkt.returned)));
+
+	if (pkt.rob_index != -1 || pkt.lq_index != UINT32_MAX || pkt.sq_index != UINT32_MAX) {
+		cout << " | rob: " << pkt.rob_index
+		     << " | lq: " << (int)pkt.lq_index
+		     << " | sq: " << (int)pkt.sq_index;
+	}
+
+	if (pkt.trans_id != 0 || pkt.trans_sub_type != 0 || pkt.is_ptw || pkt.is_lamp) {
+		cout << " | trans_id: " << pkt.trans_id
+		     << " | sub_type: " << (pkt.trans_sub_type == TRANS_SUBTYPE_PTW ? "PTW" : (pkt.trans_sub_type == TRANS_SUBTYPE_LAMP ? "LAMP" : to_string((int)pkt.trans_sub_type)))
+		     << " | flags:[is_ptw=" << (int)pkt.is_ptw
+		     << ", is_lamp=" << (int)pkt.is_lamp
+		     << ", cnl=" << (int)pkt.canceled
+		     << ", lose=" << (int)pkt.is_losing_path
+		     << ", nodram=" << (int)pkt.lamp_no_dram << "]";
+	} else {
+		cout << " | flags:[is_ptw=" << (int)pkt.is_ptw
+		     << ", is_data=" << (int)pkt.is_data
+		     << ", instr=" << (int)pkt.instruction
+		     << ", fill_l1i=" << (int)pkt.fill_l1i
+		     << ", fill_l1d=" << (int)pkt.fill_l1d << "]";
+	}
+	cout << "\n";
+}
+
+void dump_packet_queue(const string &q_name, PACKET_QUEUE &q, uint64_t current_cycle)
+{
+	uint32_t active_count = 0;
+	for (uint32_t i = 0; i < q.SIZE; i++) {
+		if (q.entry[i].address != 0 || q.entry[i].full_addr != 0) {
+			active_count++;
+		}
+	}
+
+	cout << "--- " << q_name << " (occupancy: " << q.occupancy
+	     << ", valid_entries: " << active_count
+	     << ", SIZE: " << q.SIZE
+	     << ", head: " << q.head
+	     << ", tail: " << q.tail << ") ---\n";
+
+	if (active_count == 0 && q.occupancy == 0) {
+		cout << "  <empty>\n";
+		return;
+	}
+
+	for (uint32_t i = 0; i < q.SIZE; i++) {
+		if (q.entry[i].address != 0 || q.entry[i].full_addr != 0) {
+			dump_packet(q_name, i, q.entry[i], current_cycle);
+		}
+	}
+}
+
+void dump_all_packet_queues(int signal)
+{
+	uint64_t curr = current_core_cycle[0];
+	cout << "\n================================================================================\n";
+	cout << "ALL PACKETS DUMP ON SIGNAL " << signal;
+	if (signal == SIGABRT) cout << " (SIGABRT / abort / assertion failure)";
+	else if (signal == SIGSEGV) cout << " (SIGSEGV / segmentation fault)";
+	else if (signal == SIGINT) cout << " (SIGINT / interrupt)";
+	else if (signal == SIGTERM) cout << " (SIGTERM / terminate)";
+	cout << " AT CYCLE " << curr << "\n";
+	cout << "================================================================================\n";
+
+	for (uint32_t cpu = 0; cpu < NUM_CPUS; cpu++) {
+		uint64_t c_curr = current_core_cycle[cpu];
+		cout << "\n>>> CORE " << cpu << " (current_cycle: " << c_curr << ") <<<\n";
+
+		// ITLB
+		dump_packet_queue("cpu" + to_string(cpu) + "_ITLB_MSHR", ooo_cpu[cpu].ITLB.MSHR, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_ITLB_RQ", ooo_cpu[cpu].ITLB.RQ, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_ITLB_WQ", ooo_cpu[cpu].ITLB.WQ, c_curr);
+
+		// DTLB
+		dump_packet_queue("cpu" + to_string(cpu) + "_DTLB_MSHR", ooo_cpu[cpu].DTLB.MSHR, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_DTLB_RQ", ooo_cpu[cpu].DTLB.RQ, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_DTLB_WQ", ooo_cpu[cpu].DTLB.WQ, c_curr);
+
+		// STLB
+		dump_packet_queue("cpu" + to_string(cpu) + "_STLB_MSHR", ooo_cpu[cpu].STLB.MSHR, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_STLB_RQ", ooo_cpu[cpu].STLB.RQ, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_STLB_WQ", ooo_cpu[cpu].STLB.WQ, c_curr);
+
+		// L1I
+		dump_packet_queue("cpu" + to_string(cpu) + "_L1I_MSHR", ooo_cpu[cpu].L1I.MSHR, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_L1I_RQ", ooo_cpu[cpu].L1I.RQ, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_L1I_WQ", ooo_cpu[cpu].L1I.WQ, c_curr);
+
+		// L1D
+		dump_packet_queue("cpu" + to_string(cpu) + "_L1D_MSHR", ooo_cpu[cpu].L1D.MSHR, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_L1D_RQ", ooo_cpu[cpu].L1D.RQ, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_L1D_WQ", ooo_cpu[cpu].L1D.WQ, c_curr);
+
+		// L2C
+		dump_packet_queue("cpu" + to_string(cpu) + "_L2C_MSHR", ooo_cpu[cpu].L2C.MSHR, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_L2C_RQ", ooo_cpu[cpu].L2C.RQ, c_curr);
+		dump_packet_queue("cpu" + to_string(cpu) + "_L2C_WQ", ooo_cpu[cpu].L2C.WQ, c_curr);
+	}
+
+	// Uncore LLC
+	cout << "\n>>> UNCORE LLC <<<\n";
+	dump_packet_queue("LLC_MSHR", uncore.LLC.MSHR, curr);
+	dump_packet_queue("LLC_RQ", uncore.LLC.RQ, curr);
+	dump_packet_queue("LLC_WQ", uncore.LLC.WQ, curr);
+
+	// Uncore DRAM
+	cout << "\n>>> UNCORE DRAM <<<\n";
+	for (uint32_t ch = 0; ch < DRAM_CHANNELS; ch++) {
+		dump_packet_queue("DRAM_RQ_ch" + to_string(ch), uncore.DRAM.RQ[ch], curr);
+		dump_packet_queue("DRAM_WQ_ch" + to_string(ch), uncore.DRAM.WQ[ch], curr);
+	}
+
+	// PTW / LAMP Active Transactions
+	cout << "\n>>> PTW / LAMP ACTIVE TRANSACTIONS (count: " << lamp_system.active_transactions.size() << ") <<<\n";
+	if (lamp_system.active_transactions.empty()) {
+		cout << "  <none>\n";
+	} else {
+		for (auto &pair : lamp_system.active_transactions) {
+			auto &tx = pair.second;
+			cout << "  [trans_id " << tx.trans_id << "]"
+			     << " cpu=" << tx.cpu
+			     << " instr_id=" << tx.instr_id
+			     << " state=" << (tx.state == STATE_PENDING ? "PENDING" : (tx.state == STATE_COMPLETED_BY_LAMP ? "COMPLETED_LAMP" : "COMPLETED_PTW"))
+			     << " is_itlb=" << tx.is_instruction
+			     << " vpn=0x" << hex << tx.vpn
+			     << " va=0x" << tx.va << dec
+			     << " current_ptw_lvl=" << tx.current_ptw_lvl
+			     << " ptw_inflight=" << tx.ptw_pkt_inflight
+			     << " lamp_inflight=" << tx.lamp_pkt_inflight
+			     << " ptw_needs_issue=" << tx.ptw_needs_issue
+			     << " lamp_needs_issue=" << tx.lamp_needs_issue
+			     << " trigger_cycle=" << tx.trigger_cycle
+			     << " (age: " << (curr >= tx.trigger_cycle ? (curr - tx.trigger_cycle) : 0) << " cyc)\n";
+		}
+	}
+
+	cout << "================================================================================\n" << endl;
+	cout.flush();
+}
+
 void signal_handler(int signal) 
 {
-	cout << "Caught signal: " << signal << endl;
+	static volatile sig_atomic_t already_handling = 0;
+	if (already_handling) {
+		_exit(128 + signal);
+	}
+	already_handling = 1;
+
+	dump_all_packet_queues(signal);
 	exit(1);
 }
 
@@ -1043,6 +1236,126 @@ void issue_ptw_traffic_packet(uint32_t cpu, uint64_t address, uint64_t instr_id,
 	start_cache.add_rq(&packet);
 }
 
+uint64_t resolve_page_table_mapping(uint32_t cpu, uint64_t unique_va, uint64_t vpage, uint64_t voffset, uint8_t &swap)
+{
+	swap = 0;
+	// check unique cache line footprint
+	map <uint64_t, uint64_t>::iterator cl_check = unique_cl[cpu].find(unique_va >> LOG2_BLOCK_SIZE);
+	if (cl_check == unique_cl[cpu].end()) { // we've never seen this cache line before
+		unique_cl[cpu].insert(make_pair(unique_va >> LOG2_BLOCK_SIZE, 0));
+		num_cl[cpu]++;
+	} else {
+		cl_check->second++;
+	}
+
+	map <uint64_t, uint64_t>::iterator pr = page_table.find(vpage);
+	if (pr == page_table.end()) { // no VA => PA translation found 
+		uint64_t high_bit_mask = rotr64(cpu, lg2(NUM_CPUS));
+		if (allocated_pages >= DRAM_PAGES) { // not enough memory
+			uint8_t  found_NRU = 0;
+			uint64_t NRU_vpage = 0;
+			for (pr = page_table.begin(); pr != page_table.end(); pr++) {
+				NRU_vpage = pr->first;
+				if (recent_page.find(NRU_vpage) == recent_page.end()) {
+					found_NRU = 1;
+					break;
+				}
+			}
+#ifdef SANITY_CHECK
+			if (found_NRU == 0 || pr == page_table.end())
+				assert(0);
+#endif
+			DP ( if (warmup_complete[cpu]) {
+					cout << "[SWAP] update page table NRU_vpage: " << hex << pr->first << " new_vpage: " << vpage << " ppage: " << pr->second << dec << endl; });
+
+			uint64_t mapped_ppage = pr->second;
+			page_table.erase(pr);
+			page_table.insert(make_pair(vpage, mapped_ppage));
+
+			map <uint64_t, uint64_t>::iterator ppage_check = inverse_table.find(mapped_ppage);
+#ifdef SANITY_CHECK
+			if (ppage_check == inverse_table.end())
+				assert(0);
+#endif
+			ppage_check->second = vpage;
+
+			DP ( if (warmup_complete[cpu]) {
+					cout << "[SWAP] update inverse table NRU_vpage: " << hex << NRU_vpage << " new_vpage: ";
+					cout << ppage_check->second << " ppage: " << ppage_check->first << dec << endl; });
+
+			page_queue.pop();
+			page_queue.push(vpage);
+
+			for (uint32_t i=0; i<BLOCK_SIZE; i++) {
+				uint64_t cl_addr = (mapped_ppage << LOG2_BLOCK_SIZE) | i;
+				uint64_t tlb_claddr = (NRU_vpage << LOG2_BLOCK_SIZE) | i;
+				ooo_cpu[cpu].ITLB.invalidate_entry(NRU_vpage, tlb_claddr);
+				ooo_cpu[cpu].DTLB.invalidate_entry(NRU_vpage, tlb_claddr);
+				ooo_cpu[cpu].STLB.invalidate_entry(NRU_vpage, tlb_claddr);
+
+				ooo_cpu[cpu].L1I.invalidate_entry(cl_addr, cl_addr);
+				ooo_cpu[cpu].L1D.invalidate_entry(cl_addr, cl_addr);
+				ooo_cpu[cpu].L2C.invalidate_entry(cl_addr, cl_addr);
+				uncore.LLC.invalidate_entry(cl_addr, cl_addr);
+			}
+
+			// LAMP: Invalidate the swapped-out virtual page's leaf-PTE slot in L2C and LLC
+			lamp_system.invalidate_leaf_cache(cpu, NRU_vpage & ~high_bit_mask);
+			swap = 1;
+		} else {
+			uint64_t random_ppage;
+			uint8_t fragmented = 0;
+			if (num_adjacent_page > 0)
+				random_ppage = ++previous_ppage;
+			else {
+				random_ppage = champsim_rand.draw_rand();
+				fragmented = 1;
+			}
+
+			while (1) { 
+				map <uint64_t, uint64_t>::iterator ppage_check = inverse_table.find(random_ppage); 
+				if (ppage_check != inverse_table.end()) { 
+					DP ( if (warmup_complete[cpu]) {
+							cout << "vpage: " << hex << ppage_check->first << " is already mapped to ppage: " << random_ppage << dec << endl; }); 
+					if (num_adjacent_page > 0)
+						fragmented = 1;
+					random_ppage = champsim_rand.draw_rand();
+				} else {
+					break;
+				}
+			}
+
+			page_table.insert(make_pair(vpage, random_ppage));
+			inverse_table.insert(make_pair(random_ppage, vpage));
+			page_queue.push(vpage);
+			previous_ppage = random_ppage;
+			num_adjacent_page--;
+			num_page[cpu]++;
+			allocated_pages++;
+
+			if (fragmented) {
+				num_adjacent_page = 1 << (rand() % 10);
+				DP ( if (warmup_complete[cpu]) {
+						cout << "Recalculate num_adjacent_page: " << num_adjacent_page << endl; });
+			}
+		}
+
+		if (swap)
+			major_fault[cpu]++;
+		else
+			minor_fault[cpu]++;
+	}
+
+	pr = page_table.find(vpage);
+#ifdef SANITY_CHECK
+	if (pr == page_table.end())
+		assert(0);
+#endif
+	uint64_t ppage = pr->second;
+	uint64_t pa = (ppage << LOG2_PAGE_SIZE) | voffset;
+	return pa;
+}
+
 
 VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t unique_vpage, uint64_t ip, int type, int iflag, bool magic)
 {
@@ -1072,142 +1385,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 		ooo_cpu[cpu].STLB.sector_tracker.record_miss(unique_vpage, is_non_compulsory);
 	}
 
-	// smart random number generator
-	uint64_t random_ppage;
-
-	map <uint64_t, uint64_t>::iterator pr = page_table.begin();
-	map <uint64_t, uint64_t>::iterator ppage_check = inverse_table.begin();
-
-	// check unique cache line footprint
-	map <uint64_t, uint64_t>::iterator cl_check = unique_cl[cpu].find(unique_va >> LOG2_BLOCK_SIZE);
-	if (cl_check == unique_cl[cpu].end()) { // we've never seen this cache line before
-		unique_cl[cpu].insert(make_pair(unique_va >> LOG2_BLOCK_SIZE, 0));
-		num_cl[cpu]++;
-	}
-	else
-		cl_check->second++;
-
-	pr = page_table.find(vpage);
-	if (pr == page_table.end()) { // no VA => PA translation found 
-
-		if (allocated_pages >= DRAM_PAGES) { // not enough memory
-
-			uint8_t  found_NRU = 0;
-			uint64_t NRU_vpage = 0; // implement it
-			map <uint64_t, uint64_t>::iterator pr2 = recent_page.begin();
-			for (pr = page_table.begin(); pr != page_table.end(); pr++) {
-
-				NRU_vpage = pr->first;
-				if (recent_page.find(NRU_vpage) == recent_page.end()) {
-					found_NRU = 1;
-					break;
-				}
-			}
-#ifdef SANITY_CHECK
-			if (found_NRU == 0)
-				assert(0);
-
-			if (pr == page_table.end())
-				assert(0);
-#endif
-			DP ( if (warmup_complete[cpu]) {
-					cout << "[SWAP] update page table NRU_vpage: " << hex << pr->first << " new_vpage: " << vpage << " ppage: " << pr->second << dec << endl; });
-
-			uint64_t mapped_ppage = pr->second;
-			page_table.erase(pr);
-			page_table.insert(make_pair(vpage, mapped_ppage));
-
-			ppage_check = inverse_table.find(mapped_ppage);
-#ifdef SANITY_CHECK
-			if (ppage_check == inverse_table.end())
-				assert(0);
-#endif
-			ppage_check->second = vpage;
-
-			DP ( if (warmup_complete[cpu]) {
-					cout << "[SWAP] update inverse table NRU_vpage: " << hex << NRU_vpage << " new_vpage: ";
-					cout << ppage_check->second << " ppage: " << ppage_check->first << dec << endl; });
-
-			page_queue.pop();
-			page_queue.push(vpage);
-
-			
-			for (uint32_t i=0; i<BLOCK_SIZE; i++) {
-				uint64_t cl_addr = (mapped_ppage << LOG2_BLOCK_SIZE) | i;
-
-				// since we are indexin using cacheline but tag from vpn
-				uint64_t tlb_claddr = (NRU_vpage << LOG2_BLOCK_SIZE) | i;
-				ooo_cpu[cpu].ITLB.invalidate_entry(NRU_vpage, tlb_claddr);
-				ooo_cpu[cpu].DTLB.invalidate_entry(NRU_vpage, tlb_claddr);
-				ooo_cpu[cpu].STLB.invalidate_entry(NRU_vpage, tlb_claddr);
-
-				ooo_cpu[cpu].L1I.invalidate_entry(cl_addr, cl_addr);
-				ooo_cpu[cpu].L1D.invalidate_entry(cl_addr, cl_addr);
-				ooo_cpu[cpu].L2C.invalidate_entry(cl_addr, cl_addr);
-				uncore.LLC.invalidate_entry(cl_addr, cl_addr);
-			}
-
-			// LAMP: Invalidate the swapped-out virtual page's leaf-PTE slot in L2C and LLC
-			lamp_system.invalidate_leaf_cache(cpu, NRU_vpage & ~high_bit_mask);
-
-			swap = 1;
-		} else {
-			uint8_t fragmented = 0;
-			if (num_adjacent_page > 0)
-				random_ppage = ++previous_ppage;
-			else {
-				random_ppage = champsim_rand.draw_rand();
-				fragmented = 1;
-			}
-
-			while (1) { 
-				ppage_check = inverse_table.find(random_ppage); 
-				if (ppage_check != inverse_table.end()) { 
-					DP ( if (warmup_complete[cpu]) {
-							cout << "vpage: " << hex << ppage_check->first << " is already mapped to ppage: " << random_ppage << dec << endl; }); 
-
-					if (num_adjacent_page > 0)
-						fragmented = 1;
-
-					random_ppage = champsim_rand.draw_rand();
-				}
-				else
-					break;
-			}
-
-			page_table.insert(make_pair(vpage, random_ppage));
-			inverse_table.insert(make_pair(random_ppage, vpage));
-			page_queue.push(vpage);
-			previous_ppage = random_ppage;
-			num_adjacent_page--;
-			num_page[cpu]++;
-			allocated_pages++;
-
-			if (fragmented) {
-				num_adjacent_page = 1 << (rand() % 10);
-				DP ( if (warmup_complete[cpu]) {
-						cout << "Recalculate num_adjacent_page: " << num_adjacent_page << endl; });
-			}
-		}
-
-		if (swap)
-			major_fault[cpu]++;
-		else
-			minor_fault[cpu]++;
-	}
-	else {
-		//printf("Found  vpage: %lx  random_ppage: %lx\n", vpage, pr->second);
-	}
-
-	pr = page_table.find(vpage);
-#ifdef SANITY_CHECK
-	if (pr == page_table.end())
-		assert(0);
-#endif
-	uint64_t ppage = pr->second;
-
-	uint64_t pa = ppage << LOG2_PAGE_SIZE;
-	pa |= voffset;
+	uint64_t pa = resolve_page_table_mapping(cpu, unique_va, vpage, voffset, swap);
 
 	DP ( if (warmup_complete[cpu]) {
 			cout << "[PAGE_TABLE] instr_id: " << instr_id << " vpage: " << hex << vpage;
@@ -1977,12 +2155,15 @@ int main(int argc, char** argv)
 {
 	cout << "Source commit: " << CHAMPSIM_GIT_COMMIT << '\n'
 	     << "Source branch: " << CHAMPSIM_GIT_BRANCH << '\n';
-	// interrupt signal hanlder
-	struct sigaction sigIntHandler;
-	sigIntHandler.sa_handler = signal_handler;
-	sigemptyset(&sigIntHandler.sa_mask);
-	sigIntHandler.sa_flags = 0;
-	sigaction(SIGINT, &sigIntHandler, NULL);
+	// signal handlers for interrupt, abort, and fatal signals
+	struct sigaction sigHandler;
+	sigHandler.sa_handler = signal_handler;
+	sigemptyset(&sigHandler.sa_mask);
+	sigHandler.sa_flags = 0;
+	sigaction(SIGINT, &sigHandler, NULL);
+	sigaction(SIGABRT, &sigHandler, NULL);
+	sigaction(SIGSEGV, &sigHandler, NULL);
+	sigaction(SIGTERM, &sigHandler, NULL);
 
 	cout << endl << "*** ChampSim Multicore Out-of-Order Simulator ***" << endl << endl;
 
@@ -2020,6 +2201,13 @@ int main(int argc, char** argv)
 			{"stlb", optional_argument, 0, 'Z'},        // -stlb or --stlb[=0|1]: enable/disable Second-Level TLB (STLB)
 			{"enable_stlb", no_argument, 0, 'Z'},       // --enable_stlb: explicitly enable STLB
 			{"disable_stlb", no_argument, 0, 'z'},      // --disable_stlb: explicitly disable STLB
+			// Realistic PTW CLI configuration options:
+			{"realistic_ptw", optional_argument, 0, 'R'}, // --realistic_ptw[=0|1]
+			{"enable_realistic_ptw", no_argument, 0, 'R'},
+			{"disable_realistic_ptw", no_argument, 0, 'r'},
+			{"debug_ptw", optional_argument, 0, 'D'},
+			{"debug_packet", optional_argument, 0, 'D'},
+			{"debug_cache", optional_argument, 0, 'C'},
 			{0, 0, 0, 0}      
 		};
 
@@ -2132,6 +2320,28 @@ int main(int argc, char** argv)
 			case 'z': // STLB disable flag (--disable_stlb)
 				knob_stlb = 0;
 				break;
+			case 'R': // Realistic PTW enable/value flag (-realistic_ptw, --realistic_ptw)
+				if (optarg) knob_realistic_ptw = (atoi(optarg) != 0);
+				else if (optind < argc && (strcmp(argv[optind], "0") == 0 || strcmp(argv[optind], "1") == 0))
+					knob_realistic_ptw = (atoi(argv[optind++]) != 0);
+				else knob_realistic_ptw = 1;
+				break;
+			case 'r': // Realistic PTW disable flag (--disable_realistic_ptw)
+				knob_realistic_ptw = 0;
+				break;
+			case 'D': // Debug PTW & packet tracing flag (--debug_ptw)
+				if (optarg) knob_debug_ptw = (atoi(optarg) != 0);
+				else if (optind < argc && (strcmp(argv[optind], "0") == 0 || strcmp(argv[optind], "1") == 0))
+					knob_debug_ptw = (atoi(argv[optind++]) != 0);
+				else knob_debug_ptw = 1;
+				break;
+
+			case 'C': // Debug full cache activity flag (--debug_cache)
+				if (optarg) knob_debug_cache = (atoi(optarg) != 0);
+				else if (optind < argc && (strcmp(argv[optind], "0") == 0 || strcmp(argv[optind], "1") == 0))
+					knob_debug_cache = (atoi(argv[optind++]) != 0);
+				else knob_debug_cache = 1;
+				break;
 
 			default:
 				abort();
@@ -2208,6 +2418,7 @@ int main(int argc, char** argv)
 	cout << "flush_on_end: " << (uint32_t)knob_flush_on_end << endl;
 	// LAMP: Print active lamp and stlb knob values and the resulting B0/B1/L0/L1 configuration
 	cout << "lamp: " << (uint32_t)knob_lamp << endl;
+	cout << "realistic_ptw: " << (uint32_t)knob_realistic_ptw << " (PTW Mode: " << (knob_realistic_ptw ? "REALISTIC [Queue-based]" : "LOOKUP [Direct array]") << ")" << endl;
 	cout << "stlb: " << (uint32_t)knob_stlb << " (Configuration: "
 	     << (!knob_stlb && !knob_lamp ? "B0 [STLB OFF, LAMP OFF]" :
 	        (knob_stlb && !knob_lamp ? "B1 [STLB ON, LAMP OFF]" :
@@ -2461,6 +2672,10 @@ int main(int argc, char** argv)
 			// proceed one cycle
 			current_core_cycle[i]++;
 
+			if (knob_realistic_ptw) {
+				lamp_system.operate_ptw(i);
+			}
+
 			// -----------------------------------------------------------------
 			// ROB-Head Stall Attribution Sampling (Every Core Cycle)
 			// -----------------------------------------------------------------
@@ -2527,7 +2742,7 @@ int main(int argc, char** argv)
 			// -----------------------------------------------------------------
 			// Samples active PTW walker count (1 if core is stalled on walk, else 0),
 			// L2 MSHR occupancy, and LLC MSHR occupancy.
-			uint32_t ptw_occ = (stall_cycle[i] > current_core_cycle[i]) ? 1 : 0;
+			uint32_t ptw_occ = knob_realistic_ptw ? lamp_system.get_active_trans_count(i) : ((stall_cycle[i] > current_core_cycle[i]) ? 1 : 0);
 			lamp_system.record_occupancy(i, ooo_cpu[i].L2C.MSHR.occupancy, uncore.LLC.MSHR.occupancy, ptw_occ);
 
 			//cout << "Trying to process instr_id: " << ooo_cpu[i].instr_unique_id << " fetch_stall: " << +ooo_cpu[i].fetch_stall;

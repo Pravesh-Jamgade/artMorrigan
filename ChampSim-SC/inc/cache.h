@@ -24,6 +24,7 @@ enum PTW_LATENCY_MODE { PTW_LATENCY_NONE, PTW_LATENCY_STLB, PTW_LATENCY_L2, PTW_
 #define FLUSH_ON_END 1
 #define DEFAULT_LAMP 0 // Compile-time default for knob_lamp (0 = LAMP disabled, 1 = LAMP enabled; patched by configure_binary.py)
 #define DEFAULT_STLB 1 // Compile-time default for knob_stlb (1 = STLB enabled, 0 = STLB disabled; patched by configure_binary.py)
+#define DEFAULT_REALISTIC_PTW 0 // Compile-time default for knob_realistic_ptw (0 = lookup PTW, 1 = realistic queue-based PTW; patched by configure_binary.py)
 extern STLB_BLOCK_MODE stlb_block_mode;
 extern PTW_BOUND_MODE ptw_bound_mode;
 extern PTW_LATENCY_MODE ptw_latency_mode;
@@ -31,6 +32,59 @@ extern uint8_t knob_traffic_only_packets;
 extern uint8_t knob_stlb_oracle;
 bool lookup_allocated_pte(uint32_t cpu, uint64_t vpn, uint64_t *ppn);
 uint64_t allocate_or_lookup_pte_oracle(uint32_t cpu, uint64_t va, uint64_t unique_vpage);
+
+inline std::string get_packet_type_name(const PACKET &p) {
+    if (p.trans_sub_type == TRANS_SUBTYPE_PTW) return "PTW";
+    if (p.trans_sub_type == TRANS_SUBTYPE_LAMP) return "LAMP";
+    if (p.is_ptw) return "PTW";
+    if (p.is_lamp) return "LAMP";
+    switch (p.type) {
+        case LOAD: return "LOAD";
+        case RFO: return "RFO";
+        case PREFETCH: return "PREFETCH";
+        case WRITEBACK: return "WRITEBACK";
+        case TRANSLATION: return "TRANSLATION";
+        default: return "LOAD";
+    }
+}
+
+inline std::string get_cache_name(const std::string &name, uint8_t cache_type, uint32_t cpu) {
+    if (cache_type == 6) return "LLC"; // IS_LLC = 6
+    return "cpu" + std::to_string(cpu) + "_" + name;
+}
+
+inline void print_cache_activity(uint64_t cycle, uint64_t curr_cycle, const std::string &cache_name,
+                                 const std::string &event, int miss, uint32_t mshr_occ, uint32_t queue_occ,
+                                 uint64_t addr, uint64_t vaddr, uint64_t instrid, const std::string &packet_type)
+{
+    std::cout << cycle << ", "
+              << curr_cycle << ", "
+              << cache_name << ", "
+              << event << ", "
+              << miss << ", "
+              << mshr_occ << ", "
+              << queue_occ << ", 0x"
+              << std::hex << addr << ", 0x"
+              << vaddr << std::dec << ", "
+              << instrid << ", "
+              << packet_type << "\n";
+}
+
+inline void print_cache_return(uint64_t cycle, uint64_t curr_cycle, const std::string &cache_name,
+                               uint64_t addr, uint64_t vaddr, uint64_t instrid, const std::string &packet_type,
+                               const std::string &event = "completed")
+{
+    std::cout << cycle << ", "
+              << curr_cycle << ", "
+              << cache_name << ", "
+              << event << ", 0x"
+              << std::hex << addr << ", 0x"
+              << vaddr << std::dec << ", "
+              << instrid << ", "
+              << packet_type << "\n";
+}
+
+void dump_all_packet_queues(int signal = 0);
 
 #define P2TLB 0
 #define PTW_START_LEVEL 2 // 1: L1D, 2: L2C
@@ -276,6 +330,37 @@ class CACHE : public MEMORY {
 		roi_hit[NUM_CPUS][NUM_TYPES],
 		roi_miss[NUM_CPUS][NUM_TYPES];
 
+		// TRANSLATION sub-type breakdown (index: TRANS_SUBTYPE_PTW / TRANS_SUBTYPE_LAMP).
+		// The totals of these equal the TRANSLATION bucket of sim_access/sim_hit/sim_miss.
+		uint64_t sim_trans_access[NUM_CPUS][NUM_TRANS_SUBTYPES],
+		sim_trans_hit[NUM_CPUS][NUM_TRANS_SUBTYPES],
+		sim_trans_miss[NUM_CPUS][NUM_TRANS_SUBTYPES],
+		roi_trans_access[NUM_CPUS][NUM_TRANS_SUBTYPES],
+		roi_trans_hit[NUM_CPUS][NUM_TRANS_SUBTYPES],
+		roi_trans_miss[NUM_CPUS][NUM_TRANS_SUBTYPES];
+
+		// Stats bucket for a packet: realistic-mode translation packets (PTW / LAMP) are
+		// LOAD packets for the hierarchy but are reported under TRANSLATION.
+		inline uint32_t stat_type(const PACKET &p) const {
+			return p.trans_sub_type ? TRANSLATION : p.type;
+		}
+		// Records one translation access (with sub-type) into all TRANSLATION counters.
+		inline void record_translation_stat(uint32_t c, uint8_t sub_type, bool is_hit) {
+			if (sub_type >= NUM_TRANS_SUBTYPES) sub_type = TRANS_SUBTYPE_PTW;
+			sim_access[c][TRANSLATION]++;
+			ACCESS[TRANSLATION]++;
+			sim_trans_access[c][sub_type]++;
+			if (is_hit) {
+				sim_hit[c][TRANSLATION]++;
+				HIT[TRANSLATION]++;
+				sim_trans_hit[c][sub_type]++;
+			} else {
+				sim_miss[c][TRANSLATION]++;
+				MISS[TRANSLATION]++;
+				sim_trans_miss[c][sub_type]++;
+			}
+		}
+
 		uint64_t free_distance_table[14];
 
 		uint64_t pml4[PML4_SET][PML4_WAY], pdp[PDP_SET][PDP_WAY], pd[PD_SET][PD_WAY];
@@ -455,6 +540,10 @@ class CACHE : public MEMORY {
 						roi_access[i][j] = 0;
 						roi_hit[i][j] = 0;
 						roi_miss[i][j] = 0;
+					}
+					for (uint32_t j=0; j<NUM_TRANS_SUBTYPES; j++) {
+						sim_trans_access[i][j] = sim_trans_hit[i][j] = sim_trans_miss[i][j] = 0;
+						roi_trans_access[i][j] = roi_trans_hit[i][j] = roi_trans_miss[i][j] = 0;
 					}
 				}
 

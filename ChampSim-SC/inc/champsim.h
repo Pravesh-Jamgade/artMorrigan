@@ -121,6 +121,7 @@ struct VA_TO_PA_RESULT {
 };
 
 VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t unique_vpage, uint64_t ip, int type, int iflag, bool magic);
+uint64_t resolve_page_table_mapping(uint32_t cpu, uint64_t unique_va, uint64_t vpage, uint64_t voffset, uint8_t &swap);
 int mmu_cache_prefetch_search(uint32_t cpu, uint64_t vpage, int swap, uint64_t instr_id, uint64_t ip, int type, int iflag);
   //va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t unique_vpage, uint8_t is_code);
 

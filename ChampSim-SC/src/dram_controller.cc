@@ -1,4 +1,5 @@
 #include "dram_controller.h"
+#include "cache.h"
 
 // initialized in main.cc
 uint32_t DRAM_MTPS, DRAM_DBUS_RETURN_TIME,
@@ -331,11 +332,14 @@ void MEMORY_CONTROLLER::process(PACKET_QUEUE *queue)
                 cout << " current_cycle: " << current_core_cycle[op_cpu] << " event_cycle: " << queue->entry[request_index].event_cycle << endl; });
 
                 // send data back to the core cache hierarchy
+                // In realistic PTW mode, in-flight PTW requests return data to the LLC MSHR.
                 // The legacy PTW obtains the translation synchronously, but its
-                // backing read still participates in DRAM scheduling.  It has no
+                // backing read still participates in DRAM scheduling. It has no
                 // cache MSHR waiting for a data callback unless it is a TrafficOnlyPacket.
-                if (!queue->entry[request_index].is_ptw || queue->entry[request_index].traffic_only)
+                if (knob_realistic_ptw || !queue->entry[request_index].is_ptw || queue->entry[request_index].traffic_only) {
+                    queue->entry[request_index].hit_where = 4;
                     upper_level_dcache[op_cpu]->return_data(&queue->entry[request_index]);
+                }
 
                 if (bank_request[op_channel][op_rank][op_bank].row_buffer_hit)
                     queue->ROW_BUFFER_HIT++;
@@ -425,8 +429,13 @@ int MEMORY_CONTROLLER::add_rq(PACKET *packet)
             upper_level_dcache[packet->cpu]->return_data(packet);
             return -1;
         }
-		if (packet->is_ptw)
+		if (packet->is_ptw) {
+			if (knob_realistic_ptw) {
+				packet->hit_where = 4;
+				upper_level_dcache[packet->cpu]->return_data(packet);
+			}
 			return -1;
+		}
         if (packet->instruction) 
             upper_level_icache[packet->cpu]->return_data(packet);
         if (packet->is_data)
@@ -466,8 +475,27 @@ int MEMORY_CONTROLLER::add_rq(PACKET *packet)
 
     // check for duplicates in the read queue
     int index = check_dram_queue(&RQ[channel], packet);
-    if (index != -1)
+    if (index != -1) {
+        if (!packet->canceled && !packet->is_losing_path) {
+            RQ[channel].entry[index].canceled = 0;
+            RQ[channel].entry[index].is_losing_path = 0;
+        }
+        if (packet->trans_id != 0) {
+            if (RQ[channel].entry[index].trans_id == 0) {
+                RQ[channel].entry[index].trans_id = packet->trans_id;
+                RQ[channel].entry[index].is_ptw = packet->is_ptw;
+                RQ[channel].entry[index].trans_sub_type = packet->trans_sub_type;
+            } else if (RQ[channel].entry[index].trans_id != packet->trans_id) {
+                RQ[channel].entry[index].merged_trans_ids.push_back(packet->trans_id);
+            }
+            for (uint64_t mid : packet->merged_trans_ids) {
+                if (mid != 0 && mid != RQ[channel].entry[index].trans_id) {
+                    RQ[channel].entry[index].merged_trans_ids.push_back(mid);
+                }
+            }
+        }
         return index; // merged index
+    }
 
     // search for the empty index
     for (index=0; index<DRAM_RQ_SIZE; index++) {

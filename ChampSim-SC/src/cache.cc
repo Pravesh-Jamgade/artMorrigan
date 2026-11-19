@@ -316,8 +316,13 @@ void CACHE::handle_fill()
 				update_replacement_state(fill_cpu, set, way, MSHR.entry[mshr_index].full_addr, MSHR.entry[mshr_index].ip, 0, MSHR.entry[mshr_index].type, 0);
 
 			// COLLECT STATS
-			sim_miss[fill_cpu][MSHR.entry[mshr_index].type]++;
-			sim_access[fill_cpu][MSHR.entry[mshr_index].type]++;
+			uint32_t s_type_bypass = stat_type(MSHR.entry[mshr_index]);
+			sim_miss[fill_cpu][s_type_bypass]++;
+			sim_access[fill_cpu][s_type_bypass]++;
+			if (MSHR.entry[mshr_index].trans_sub_type) {
+				sim_trans_miss[fill_cpu][MSHR.entry[mshr_index].trans_sub_type]++;
+				sim_trans_access[fill_cpu][MSHR.entry[mshr_index].trans_sub_type]++;
+			}
 
 			// check fill level
 			if (MSHR.entry[mshr_index].fill_level < fill_level) {
@@ -427,8 +432,13 @@ void CACHE::handle_fill()
 				update_replacement_state(fill_cpu, set, way, MSHR.entry[mshr_index].full_addr, MSHR.entry[mshr_index].ip, block[set][way].full_addr, MSHR.entry[mshr_index].type, 0);
 
 			// COLLECT STATS
-			sim_miss[fill_cpu][MSHR.entry[mshr_index].type]++;
-			sim_access[fill_cpu][MSHR.entry[mshr_index].type]++;
+			uint32_t s_type_bypass = stat_type(MSHR.entry[mshr_index]);
+			sim_miss[fill_cpu][s_type_bypass]++;
+			sim_access[fill_cpu][s_type_bypass]++;
+			if (MSHR.entry[mshr_index].trans_sub_type) {
+				sim_trans_miss[fill_cpu][MSHR.entry[mshr_index].trans_sub_type]++;
+				sim_trans_access[fill_cpu][MSHR.entry[mshr_index].trans_sub_type]++;
+			}
 
 			fill_cache(set, way, &MSHR.entry[mshr_index]);
 
@@ -461,6 +471,12 @@ void CACHE::handle_fill()
 				}
 			}
 
+			if (MSHR.entry[mshr_index].is_ptw && MSHR.entry[mshr_index].trans_sub_type != TRANS_SUBTYPE_NONE && MSHR.entry[mshr_index].fill_level == fill_level) {
+				if (knob_realistic_ptw) {
+					lamp_system.on_translation_packet_return(&MSHR.entry[mshr_index], cache_type, MSHR.entry[mshr_index].hit_where);
+				}
+			}
+
 			// update processed packets
 			if (cache_type == IS_ITLB) { 
 				MSHR.entry[mshr_index].instruction_pa = block[set][way].data;
@@ -477,7 +493,7 @@ void CACHE::handle_fill()
 					PROCESSED.add_queue(&MSHR.entry[mshr_index]);
 			}
 			//else if (cache_type == IS_L1D) {
-			else if ((cache_type == IS_L1D) && (MSHR.entry[mshr_index].type != PREFETCH)) {
+			else if ((cache_type == IS_L1D) && (MSHR.entry[mshr_index].type != PREFETCH) && !MSHR.entry[mshr_index].is_ptw) {
 				if (PROCESSED.occupancy < PROCESSED.SIZE)
 					PROCESSED.add_queue(&MSHR.entry[mshr_index]);
 			}
@@ -516,6 +532,15 @@ void CACHE::handle_fill()
 			// access cache
 			uint32_t set = get_set(WQ.entry[index].address);
 			int way = check_hit(&WQ.entry[index]);
+
+			if (knob_debug_cache && cache_type >= IS_STLB) {
+				uint64_t p_addr = (cache_type == IS_STLB) ? (WQ.entry[index].address << LOG2_PAGE_SIZE) : (WQ.entry[index].address << LOG2_BLOCK_SIZE);
+				uint64_t v_addr = WQ.entry[index].full_addr ? WQ.entry[index].full_addr : p_addr;
+				int is_miss = (way >= 0) ? 0 : 1;
+				print_cache_activity(WQ.entry[index].event_cycle, current_core_cycle[writeback_cpu],
+				                     get_cache_name(NAME, cache_type, writeback_cpu), "writeback", is_miss, MSHR.occupancy, WQ.occupancy,
+				                     p_addr, v_addr, WQ.entry[index].instr_id, get_packet_type_name(WQ.entry[index]));
+			}
 
 			if (way >= 0) { // writeback hit (or RFO hit for L1D)
 				mark_cache_access(set, way, WQ.entry[index].type, WQ.entry[index].full_addr);
@@ -815,6 +840,15 @@ void CACHE::handle_fill()
 			if ((RQ.entry[RQ.head].event_cycle <= current_core_cycle[read_cpu]) && (RQ.occupancy > 0)) {
 				int index = RQ.head;
 
+				if (RQ.entry[index].canceled || RQ.entry[index].is_losing_path) {
+					lamp_system.record_late_response_ignored(read_cpu, &RQ.entry[index]);
+					RQ.remove_queue(&RQ.entry[index]);
+					reads_available_this_cycle--;
+					if (reads_available_this_cycle == 0)
+						return;
+					continue;
+				}
+
 				if (knob_traffic_only_packets && RQ.entry[index].traffic_only) {
 					if (RQ.entry[index].traffic_target_fill_level <= fill_level) {
 						if (RQ.entry[index].fill_level < fill_level) {
@@ -872,6 +906,15 @@ void CACHE::handle_fill()
 				uint32_t set = get_set(RQ.entry[index].address);
 				int way = check_hit(&RQ.entry[index]);
 
+				if (knob_debug_cache && cache_type >= IS_STLB) {
+					uint64_t p_addr = (cache_type == IS_STLB) ? (RQ.entry[index].address << LOG2_PAGE_SIZE) : (RQ.entry[index].address << LOG2_BLOCK_SIZE);
+					uint64_t v_addr = RQ.entry[index].full_addr ? RQ.entry[index].full_addr : p_addr;
+					int is_miss = (way >= 0) ? 0 : 1;
+					print_cache_activity(RQ.entry[index].event_cycle, current_core_cycle[read_cpu],
+					                     get_cache_name(NAME, cache_type, read_cpu), "read", is_miss, MSHR.occupancy, RQ.occupancy,
+					                     p_addr, v_addr, RQ.entry[index].instr_id, get_packet_type_name(RQ.entry[index]));
+				}
+
 				//if (cache_type == IS_ITLB)
 				//	ooo_cpu[0].STLB.code_footprint.insert(make_pair(RQ.entry[index].address, 1));
 
@@ -902,7 +945,7 @@ void CACHE::handle_fill()
 							PROCESSED.add_queue(&RQ.entry[index]);
 					}
 					//else if (cache_type == IS_L1D)
-					else if ((cache_type == IS_L1D) && (RQ.entry[index].type != PREFETCH)) {
+					else if ((cache_type == IS_L1D) && (RQ.entry[index].type != PREFETCH) && !RQ.entry[index].is_ptw) {
 						if (PROCESSED.occupancy < PROCESSED.SIZE)
 							PROCESSED.add_queue(&RQ.entry[index]);
 					}
@@ -932,8 +975,13 @@ void CACHE::handle_fill()
 						update_replacement_state(read_cpu, set, way, block[set][way].full_addr, RQ.entry[index].ip, 0, RQ.entry[index].type, 1);
 
 					// COLLECT STATS
-					sim_hit[read_cpu][RQ.entry[index].type]++;
-					sim_access[read_cpu][RQ.entry[index].type]++;
+					uint32_t s_type_hit = stat_type(RQ.entry[index]);
+					sim_hit[read_cpu][s_type_hit]++;
+					sim_access[read_cpu][s_type_hit]++;
+					if (RQ.entry[index].trans_sub_type) {
+						sim_trans_hit[read_cpu][RQ.entry[index].trans_sub_type]++;
+						sim_trans_access[read_cpu][RQ.entry[index].trans_sub_type]++;
+					}
 
 					// check fill level
 					if (RQ.entry[index].fill_level < fill_level) {
@@ -958,6 +1006,12 @@ void CACHE::handle_fill()
 						}
 					}
 
+					if (RQ.entry[index].is_ptw && RQ.entry[index].trans_sub_type != TRANS_SUBTYPE_NONE && RQ.entry[index].fill_level == fill_level) {
+						if (knob_realistic_ptw) {
+							lamp_system.on_translation_packet_return(&RQ.entry[index], cache_type, (cache_type == IS_L1D ? 1 : (cache_type == IS_L2C ? 2 : 3)));
+						}
+					}
+
 					// update prefetch stats and reset prefetch bit
 					if (block[set][way].prefetch) {
 						pf_useful++;
@@ -965,14 +1019,30 @@ void CACHE::handle_fill()
 					}
 					block[set][way].used = 1;
 
-					HIT[RQ.entry[index].type]++;
-					ACCESS[RQ.entry[index].type]++;
+					HIT[s_type_hit]++;
+					ACCESS[s_type_hit]++;
 
 					// remove this entry from RQ
 					RQ.remove_queue(&RQ.entry[index]);
 					reads_available_this_cycle--;
 				}
 				else { // read miss
+					if (cache_type == IS_LLC && RQ.entry[index].lamp_no_dram) {
+						sim_miss[read_cpu][TRANSLATION]++;
+						sim_access[read_cpu][TRANSLATION]++;
+						sim_trans_miss[read_cpu][TRANS_SUBTYPE_LAMP]++;
+						sim_trans_access[read_cpu][TRANS_SUBTYPE_LAMP]++;
+						MISS[TRANSLATION]++;
+						ACCESS[TRANSLATION]++;
+						if (knob_realistic_ptw) {
+							lamp_system.on_lamp_miss(read_cpu, RQ.entry[index].trans_id);
+						}
+						RQ.remove_queue(&RQ.entry[index]);
+						reads_available_this_cycle--;
+						if (reads_available_this_cycle == 0)
+							return;
+						continue;
+					}
 
 					DP ( if (warmup_complete[read_cpu]) {
 							cout << "[" << NAME << "] " << __func__ << " read miss";
@@ -1025,7 +1095,7 @@ void CACHE::handle_fill()
 
 							// cannot handle miss request until one of MSHRs is available
 							miss_handled = 0;
-							STALL[RQ.entry[index].type]++;
+							STALL[stat_type(RQ.entry[index])]++;
 						}
 						else if (mshr_index != -1) { // already in-flight miss
 
@@ -1095,6 +1165,28 @@ void CACHE::handle_fill()
 								MSHR.entry[mshr_index].fill_l1d = 1;
 							}
 
+							// Preserve merged translation transaction IDs
+							if (RQ.entry[index].trans_id != 0) {
+								if (MSHR.entry[mshr_index].trans_id == 0) {
+									MSHR.entry[mshr_index].trans_id = RQ.entry[index].trans_id;
+									MSHR.entry[mshr_index].is_ptw = RQ.entry[index].is_ptw;
+									MSHR.entry[mshr_index].trans_sub_type = RQ.entry[index].trans_sub_type;
+								} else if (MSHR.entry[mshr_index].trans_id != RQ.entry[index].trans_id) {
+									MSHR.entry[mshr_index].merged_trans_ids.push_back(RQ.entry[index].trans_id);
+								}
+								for (uint64_t mid : RQ.entry[index].merged_trans_ids) {
+									if (mid != 0 && mid != MSHR.entry[mshr_index].trans_id) {
+										MSHR.entry[mshr_index].merged_trans_ids.push_back(mid);
+									}
+								}
+							}
+
+							// If a live, non-canceled request merges into this MSHR, clear cancellation
+							if (!RQ.entry[index].canceled && !RQ.entry[index].is_losing_path) {
+								MSHR.entry[mshr_index].canceled = 0;
+								MSHR.entry[mshr_index].is_losing_path = 0;
+							}
+
 							// update request
 							if (MSHR.entry[mshr_index].type == PREFETCH) {
 								uint8_t  prior_returned = MSHR.entry[mshr_index].returned;
@@ -1106,7 +1198,7 @@ void CACHE::handle_fill()
 								MSHR.entry[mshr_index].event_cycle = prior_event_cycle;
 							}
 
-							MSHR_MERGED[RQ.entry[index].type]++;
+							MSHR_MERGED[stat_type(RQ.entry[index])]++;
 
 							DP ( if (warmup_complete[read_cpu]) {
 									cout << "[" << NAME << "] " << __func__ << " mshr merged";
@@ -1138,8 +1230,9 @@ void CACHE::handle_fill()
 							}
 						}
 
-						MISS[RQ.entry[index].type]++;
-						ACCESS[RQ.entry[index].type]++;
+						uint32_t s_type_miss = stat_type(RQ.entry[index]);
+						MISS[s_type_miss]++;
+						ACCESS[s_type_miss]++;
 
 						// remove this entry from RQ
 						RQ.remove_queue(&RQ.entry[index]);
@@ -2361,6 +2454,14 @@ void CACHE::handle_fill()
 			if (RQ.tail >= RQ.SIZE)
 				RQ.tail = 0;
 
+			if (knob_debug_cache && cache_type >= IS_STLB) {
+				uint64_t p_addr = (cache_type == IS_STLB) ? (packet->address << LOG2_PAGE_SIZE) : (packet->address << LOG2_BLOCK_SIZE);
+				uint64_t v_addr = packet->full_addr ? packet->full_addr : p_addr;
+				print_cache_activity(RQ.entry[index].event_cycle, current_core_cycle[packet->cpu],
+				                     get_cache_name(NAME, cache_type, packet->cpu), "add_queue", 0, MSHR.occupancy, RQ.occupancy,
+				                     p_addr, v_addr, packet->instr_id, get_packet_type_name(*packet));
+			}
+
 			if (packet->address == 0)
 				assert(0);
 
@@ -2408,7 +2509,7 @@ void CACHE::handle_fill()
 				assert(0);
 #endif
 			// update processed packets
-			if ((cache_type == IS_L1D) && (packet->type != PREFETCH)) {
+			if ((cache_type == IS_L1D) && (packet->type != PREFETCH) && !packet->is_ptw) {
 				if (PROCESSED.occupancy < PROCESSED.SIZE)
 					PROCESSED.add_queue(packet);
 
@@ -2430,7 +2531,6 @@ void CACHE::handle_fill()
 		// check for duplicates in the read queue
 		int index = RQ.check_queue(packet);
 		if (index != -1) {
-
 			if (packet->instruction) {
 				uint32_t rob_index = packet->rob_index;
 				RQ.entry[index].rob_index_depend_on_me.insert (rob_index);
@@ -2471,6 +2571,28 @@ void CACHE::handle_fill()
 				RQ.entry[index].fill_l1d = 1;
 			}
 
+			// Preserve merged translation transaction IDs
+			if (packet->trans_id != 0) {
+				if (RQ.entry[index].trans_id == 0) {
+					RQ.entry[index].trans_id = packet->trans_id;
+					RQ.entry[index].is_ptw = packet->is_ptw;
+					RQ.entry[index].trans_sub_type = packet->trans_sub_type;
+				} else if (RQ.entry[index].trans_id != packet->trans_id) {
+					RQ.entry[index].merged_trans_ids.push_back(packet->trans_id);
+				}
+				for (uint64_t mid : packet->merged_trans_ids) {
+					if (mid != 0 && mid != RQ.entry[index].trans_id) {
+						RQ.entry[index].merged_trans_ids.push_back(mid);
+					}
+				}
+			}
+
+			// If a live, non-canceled request merges into this RQ entry, clear cancellation
+			if (!packet->canceled && !packet->is_losing_path) {
+				RQ.entry[index].canceled = 0;
+				RQ.entry[index].is_losing_path = 0;
+			}
+
 			RQ.MERGED++;
 			RQ.ACCESS++;
 
@@ -2508,6 +2630,14 @@ void CACHE::handle_fill()
 		RQ.tail++;
 		if (RQ.tail >= RQ.SIZE)
 			RQ.tail = 0;
+
+		if (knob_debug_cache && cache_type >= IS_STLB) {
+			uint64_t p_addr = (cache_type == IS_STLB) ? (packet->address << LOG2_PAGE_SIZE) : (packet->address << LOG2_BLOCK_SIZE);
+			uint64_t v_addr = packet->full_addr ? packet->full_addr : p_addr;
+			print_cache_activity(RQ.entry[index].event_cycle, current_core_cycle[packet->cpu],
+			                     get_cache_name(NAME, cache_type, packet->cpu), "add_queue", 0, MSHR.occupancy, RQ.occupancy,
+			                     p_addr, v_addr, packet->instr_id, get_packet_type_name(*packet));
+		}
 
 		DP ( if (warmup_complete[RQ.entry[index].cpu]) {
 				cout << "[" << NAME << "_RQ] " <<  __func__ << " instr_id: " << RQ.entry[index].instr_id << " address: " << hex << RQ.entry[index].address;
@@ -2561,6 +2691,14 @@ void CACHE::handle_fill()
 		WQ.tail++;
 		if (WQ.tail >= WQ.SIZE)
 			WQ.tail = 0;
+
+		if (knob_debug_cache && cache_type >= IS_STLB) {
+			uint64_t p_addr = (cache_type == IS_STLB) ? (packet->address << LOG2_PAGE_SIZE) : (packet->address << LOG2_BLOCK_SIZE);
+			uint64_t v_addr = packet->full_addr ? packet->full_addr : p_addr;
+			print_cache_activity(WQ.entry[index].event_cycle, current_core_cycle[packet->cpu],
+			                     get_cache_name(NAME, cache_type, packet->cpu), "add_queue", 0, MSHR.occupancy, WQ.occupancy,
+			                     p_addr, v_addr, packet->instr_id, get_packet_type_name(*packet));
+		}
 
 		DP (if (warmup_complete[WQ.entry[index].cpu]) {
 				cout << "[" << NAME << "_WQ] " <<  __func__ << " instr_id: " << WQ.entry[index].instr_id << " address: " << hex << WQ.entry[index].address;
@@ -2940,6 +3078,12 @@ void CACHE::handle_fill()
 	{
 		// check MSHR information
 		int mshr_index = check_mshr(packet);
+		if (knob_debug_cache && cache_type >= IS_STLB) {
+			uint64_t p_addr = (cache_type == IS_STLB) ? (packet->address << LOG2_PAGE_SIZE) : (packet->address << LOG2_BLOCK_SIZE);
+			uint64_t v_addr = packet->full_addr ? packet->full_addr : p_addr;
+			print_cache_return(packet->event_cycle, current_core_cycle[packet->cpu],
+			                   get_cache_name(NAME, cache_type, packet->cpu), p_addr, v_addr, packet->instr_id, get_packet_type_name(*packet));
+		}
 
 		// ---------------------------------------------------------------------
 		// Cancellation-Aware Callback & MSHR Conflict Resolution
@@ -2964,8 +3108,23 @@ void CACHE::handle_fill()
 		// Prevent late responses from operating on a newly allocated MSHR entry
 		// that reused the same index for a different translation transaction.
 		if (packet->trans_id != 0 && MSHR.entry[mshr_index].trans_id != 0 && MSHR.entry[mshr_index].trans_id != packet->trans_id) {
-			lamp_system.record_late_response_ignored(packet->cpu, packet);
-			return;
+			bool is_merged = false;
+			for (uint64_t mid : MSHR.entry[mshr_index].merged_trans_ids) {
+				if (mid == packet->trans_id) {
+					is_merged = true;
+					break;
+				}
+			}
+			if (!is_merged) {
+				lamp_system.record_late_response_ignored(packet->cpu, packet);
+				return;
+			}
+		}
+
+		for (uint64_t mid : packet->merged_trans_ids) {
+			if (mid != 0 && mid != MSHR.entry[mshr_index].trans_id) {
+				MSHR.entry[mshr_index].merged_trans_ids.push_back(mid);
+			}
 		}
 
 		// MSHR holds the most updated information about this request
@@ -3031,7 +3190,7 @@ void CACHE::handle_fill()
 
 		for (uint32_t index=0; index<MSHR_SIZE; index++)
 		{
-			if (MSHR.entry[index].address == packet->address && MSHR.entry[index].traffic_only == packet->traffic_only)
+			if (MSHR.entry[index].address == packet->address && MSHR.entry[index].traffic_only == packet->traffic_only && MSHR.entry[index].lamp_no_dram == packet->lamp_no_dram)
 			{
 				//if(MSHR.entry[index].instruction != packet->instruction)
 				//  {
@@ -3152,6 +3311,87 @@ void CACHE::handle_fill()
 
 		// Record start cycle of translation miss to measure load completion and instruction fetch latency
 		lamp_system.record_translation_miss_start(read_cpu, RQ.entry[index].instr_id, is_itlb, current_core_cycle[read_cpu]);
+
+		if (knob_realistic_ptw) {
+			if (cache_type == IS_STLB) {
+				if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
+					uint64_t ignored_ppn;
+					PACKET entry = RQ.entry[index];
+					if (stlb_block_lookup(entry.address, (entry.full_addr ? entry.full_addr : entry.address), &ignored_ppn))
+						stlb_block_hits++;
+					else
+						stlb_block_misses++;
+				}
+
+				if (unsigned(RQ.entry[index].instruction) != 0) {
+					stlb_misses[1]++;
+					iflag = 1;
+					decay_timer++;
+					decay_conf_timer++;
+				} else {
+					stlb_misses[0]++;
+				}
+
+				if (iflag == 1) {
+					refresh_fctb(current_core_cycle[read_cpu]);
+					pair<int, int> answer = check_hit_stlb_pq(RQ.entry[index].address);
+					if (answer.first != -1) {
+						if (PQ.entry[answer.first].free_bit == 1 && PQ.entry[answer.first].free_distance != 0) {
+							rfhits[1]++;
+							free_hits[PQ.entry[answer.first].free_distance + 6 + (PQ.entry[answer.first].free_distance < 0) * 1]++;
+						} else {
+							rfhits[0]++;
+						}
+
+						if (warmup_complete[read_cpu]) {
+							if (PQ.entry[answer.first].irip)
+								irip_hits++;
+							else
+								sdp_hits++;
+
+							if (answer.second == 0) {
+								uint64_t num_cycles = current_core_cycle[read_cpu] - PQ.return_event_cycle(answer.first);
+								if (num_cycles < PQ.entry[answer.first].stall_cycles) {
+									add_stall_prefetch(PQ.entry[answer.first].stall_cycles - num_cycles, read_cpu);
+								}
+							}
+						}
+
+						uint64_t pa = 0;
+						if (answer.second == 0) {
+							pa = PQ.entry[answer.first].data;
+							if (PQ.entry[answer.first].lad == 1)
+								hit_prefetches_lad++;
+							PQ.remove_queue_prefetch(&PQ.entry[answer.first], answer.first);
+						}
+
+						pf_hits_pq++;
+
+						stats_side.triggers++;
+						stats_side.ptw_wins++;
+						stats_side.ptw_tlb_fills++;
+						stats_side.hist_ptw_translation_latency.record(0);
+						stats_side.load_translation_count++;
+						lamp_system.fill_leaf_cache(read_cpu, current_vpn, pa >> LOG2_PAGE_SIZE, RQ.entry[index].hit_where);
+
+						vpn_history.insert(current_vpn);
+						RQ.entry[index].data = pa >> LOG2_PAGE_SIZE;
+						RQ.entry[index].event_cycle = current_core_cycle[read_cpu];
+						return_data(&RQ.entry[index]);
+
+						int *free_indexes = sorted_free_distances();
+						stlb_prefetcher_operate(RQ.entry[index].address, RQ.entry[index].ip, 0, RQ.entry[index].type, answer.first, warmup_complete[read_cpu], free_indexes, RQ.entry[index].instr_id, iflag);
+						stlb_prefetcher_cache_fill(RQ.entry[index].address, 0, 0, 0, 0);
+						return;
+					}
+					pf_misses_pq++;
+				}
+			}
+
+			lamp_system.start_realistic_walk(read_cpu, RQ.entry[index].instr_id, full_addr, current_vpn,
+			                                 RQ.entry[index].ip, RQ.entry[index].type, is_itlb, cache_type);
+			return;
+		}
 
 		if (cache_type == IS_STLB) {
 			if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
