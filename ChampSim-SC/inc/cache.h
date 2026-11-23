@@ -170,8 +170,9 @@ class CACHE : public MEMORY {
 			uint8_t predicted_costly : 1;
 			uint8_t prediction_valid : 1;
 			uint8_t leaf_source; // 2: L2, 3: LLC, 4: DRAM
+			uint64_t ip;
 			STLB_BLOCK_ENTRY() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), non_compulsory_hit_where(0),
-			                     predicted_costly(0), prediction_valid(0), leaf_source(0) {
+			                     predicted_costly(0), prediction_valid(0), leaf_source(0), ip(0) {
 				for (int i = 0; i < STLB_PTES_PER_BLOCK; ++i) {
 					pte[i] = 0;
 					entry_offset_in_block[i] = 0;
@@ -487,7 +488,7 @@ class CACHE : public MEMORY {
 		// functions
 		pair<int, int> check_hit_stlb_pq(uint64_t vpn);
 		bool stlb_block_lookup(uint64_t vpn, uint64_t full_addr, uint64_t *ppn, bool update_lru = true);
-		void stlb_block_fill(uint32_t owner_cpu, uint64_t vpn, uint64_t full_addr, uint8_t hit_where = 0, uint8_t is_non_compulsory = 0);
+		void stlb_block_fill(uint32_t owner_cpu, uint64_t vpn, uint64_t full_addr, uint8_t hit_where = 0, uint8_t is_non_compulsory = 0, uint64_t ip = 0);
 		void stlb_block_invalidate(uint64_t vpn, uint64_t full_addr=0);
 		void evict_stlb_block(STLB_BLOCK_ENTRY &entry);
 		bool in_flush_on_end = false;

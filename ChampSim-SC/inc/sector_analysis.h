@@ -5,6 +5,7 @@
 #include <map>
 #include <unordered_map>
 #include <vector>
+#include <array>
 #include <string>
 #include <iostream>
 #include <iomanip>
@@ -111,14 +112,6 @@ public:
     void print_csv_stats(std::ostream &csv, uint32_t cpu) const;
 };
 
-// Structure representing the snapshot of a completed STLB residency
-struct ResidencySnapshot {
-    uint32_t rrc = 0;
-    uint8_t footprint = 0;
-    uint8_t fill_source = 0; // 2: L2, 3: LLC, 4: DRAM
-    bool valid = false;
-};
-
 // Characterization-only history for a translation sector
 struct SectorHistory {
     uint64_t total_misses = 0;
@@ -134,9 +127,6 @@ struct SectorHistory {
     uint8_t missed_offset_bitmap = 0;
     uint64_t same_offset_repeat_misses = 0;
     uint64_t diff_offset_repeat_misses = 0;
-
-    // Snapshot of the previous completed STLB residency for transition tracking
-    ResidencySnapshot last_residency;
 };
 
 // Constants for Per-Set Reuse Distance histograms
@@ -158,11 +148,53 @@ struct SetSectorRDTracker {
     }
 };
 
+// Statistics tracked per PC (Program Counter / Instruction Pointer) for STLB misses
+struct PCFootprintStats {
+    uint64_t total_misses = 0;
+    uint64_t repeat_misses = 0;
+    uint64_t total_evictions = 0;
+    // Evictions broken down by refill source: [0: All, 1: L2, 2: LLC, 3: DRAM]
+    uint64_t fill_level_evictions[4] = {0};
+    // Combined (fill_level, footprint) matrix: [0: All, 1: L2, 2: LLC, 3: DRAM][fp - 1: 0..STLB_PTES_PER_BLOCK-1]
+    uint64_t fp_by_fill_level[4][STLB_PTES_PER_BLOCK] = {{0}};
+};
+
+// Characterization record for a PC
+struct LocalPCRecord {
+    uint64_t pc = 0;
+    uint64_t total_misses = 0;
+    uint64_t repeat_misses = 0;
+    uint64_t total_evictions = 0;
+    uint64_t fill_level_evictions[4] = {0}; // 0: All, 1: L2, 2: LLC, 3: DRAM
+    uint64_t fp_by_fill_level[4][STLB_PTES_PER_BLOCK] = {{0}};
+    uint32_t dominant_fp[4] = {0};
+};
+
+// Characterization category summary for PCs
+struct PCCatStats {
+    std::string name;
+    uint64_t total_pcs = 0;
+    uint64_t pcs_with_source[4] = {0};
+    uint64_t total_events[4] = {0};
+    uint64_t pcs_obs_fp[4][STLB_PTES_PER_BLOCK] = {{0}};
+    uint64_t events_fp[4][STLB_PTES_PER_BLOCK] = {{0}};
+};
+
+struct PCAnalysisResults {
+    std::vector<LocalPCRecord> all_pc_list;
+    std::vector<LocalPCRecord> repeating_pc_list;
+    size_t n10 = 0, n15 = 0, n30 = 0;
+    std::vector<PCCatStats> cat_list;
+};
+
 // Comprehensive manager for SAFAR sector-level miss repeatability and persistence analysis
 class SectorTracker {
 public:
     // Sector history table mapping canonical sector identifier to SectorHistory
     std::unordered_map<uint64_t, SectorHistory> history_table;
+
+    // Per-PC footprint and miss statistics
+    std::unordered_map<uint64_t, PCFootprintStats> pc_stats;
 
     // Per-set trackers for reuse distance
     std::vector<SetSectorRDTracker> set_trackers;
@@ -178,27 +210,13 @@ public:
     uint64_t repeated_sectors_llc_events = 0;       // LLC-bound fills belonging to sectors with >= 2 misses
     uint64_t repeated_sectors_dram_events = 0;      // DRAM-bound fills belonging to sectors with >= 2 misses
 
-    // Repeat-conditioned RRC x Footprint matrices:
-    // Indexed by: [bound: 0=L2, 1=LLC, 2=DRAM][rrc_idx: 0=rrc0, 1..6=rrc1..32+][footprint - 1: 0..STLB_PTES_PER_BLOCK-1]
-    uint64_t repeat2_rrc_footprint[3][7][STLB_PTES_PER_BLOCK];
-    uint64_t repeat3_rrc_footprint[3][7][STLB_PTES_PER_BLOCK];
-    uint64_t expensive_repeat2_rrc_footprint[3][7][STLB_PTES_PER_BLOCK];
-    uint64_t expensive_repeat3_rrc_footprint[3][7][STLB_PTES_PER_BLOCK];
+    // Eviction footprint distributions broken down by leaf-PTE refill source:
+    // [0: All, 1: L2, 2: LLC, 3: DRAM][footprint - 1: 0..STLB_PTES_PER_BLOCK-1]
+    uint64_t eviction_footprint_all[4][STLB_PTES_PER_BLOCK];
 
-    // Behavioral persistence matrices:
-    // A. RRC transitions: [previous_RRC_bucket: 0..6][current_RRC_bucket: 0..6]
-    uint64_t rrc_transitions[7][7];
-
-    // B. Footprint transitions: [previous_footprint - 1: 0..STLB_PTES_PER_BLOCK-1][current_footprint - 1: 0..STLB_PTES_PER_BLOCK-1]
-    uint64_t footprint_transitions[STLB_PTES_PER_BLOCK][STLB_PTES_PER_BLOCK];
-
-    // C. Fill-source transitions: [previous_source: 0=L2, 1=LLC, 2=DRAM][current_source: 0=L2, 1=LLC, 2=DRAM]
-    uint64_t fill_source_transitions[3][3];
-
-    // Predictive conditional table:
-    // (previous_RRC_bucket, previous_footprint) -> next_fill_source
-    // Dimensions: [previous_rrc: 0..6][previous_footprint - 1: 0..STLB_PTES_PER_BLOCK-1][next_source: 0=L2, 1=LLC, 2=DRAM]
-    uint64_t prev_features_to_next_source[7][STLB_PTES_PER_BLOCK][3];
+    // Eviction footprint distributions for repeat-miss sectors (2, 3+):
+    // [repeat_idx: 0..1 (where 0: >=2, 1: >=3)][source: 0=All, 1=L2, 2=LLC, 3=DRAM][footprint - 1: 0..STLB_PTES_PER_BLOCK-1]
+    uint64_t eviction_footprint_repeated[2][4][STLB_PTES_PER_BLOCK];
 
     // Same-offset vs different-offset repetition counters
     uint64_t total_same_offset_repeat_misses = 0;
@@ -216,18 +234,21 @@ public:
     }
 
     // Called on every STLB miss (at va_to_pa)
-    void record_miss(uint64_t vpn, bool is_non_compulsory);
+    void record_miss(uint64_t vpn, bool is_non_compulsory, uint64_t ip = 0);
 
     // Called when the leaf-PTE service source is determined in va_to_pa
     void record_fill_source(uint64_t vpn, uint8_t hit_where);
 
-    // Called at STLB eviction (completed residency)
-    void record_completed_residency(uint64_t sector_tag, uint32_t rrc, uint32_t footprint, uint8_t fill_source);
+    // Called on STLB sector eviction to record footprint by fill source, repeat count, and PC
+    void record_eviction_footprint(uint64_t sector_tag, uint8_t leaf_source, uint32_t footprint, uint64_t ip = 0);
 
     // Reuse distance tracking per set
     void init_sets(uint32_t num_sets);
     void record_sector_access(uint32_t set, uint64_t sector_tag, uint8_t hit_where);
     void record_sector_eviction(uint32_t set, uint64_t sector_tag);
+
+    // Helper to analyze and summarize PC footprint & fill level characterization
+    PCAnalysisResults analyze_pc_stats() const;
 
     // Print reports
     void print_stats(std::ostream &out, uint32_t cpu) const;

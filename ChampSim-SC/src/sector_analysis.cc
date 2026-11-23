@@ -481,54 +481,24 @@ void SectorTracker::reset()
         for (int b = 0; b < NUM_POST_EVICT_RD_BINS; ++b) {
             post_evict_rd_hist[s][b] = 0;
         }
+        for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+            eviction_footprint_all[s][fp] = 0;
+            for (int r = 0; r < 2; ++r) {
+                eviction_footprint_repeated[r][s][fp] = 0;
+            }
+        }
     }
     total_sector_misses = 0;
     total_repeated_sector_miss_events = 0;
     repeated_sectors_llc_events = 0;
     repeated_sectors_dram_events = 0;
 
-    for (int b = 0; b < 3; ++b) {
-        for (int r = 0; r < 7; ++r) {
-            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
-                repeat2_rrc_footprint[b][r][fp] = 0;
-                repeat3_rrc_footprint[b][r][fp] = 0;
-                expensive_repeat2_rrc_footprint[b][r][fp] = 0;
-                expensive_repeat3_rrc_footprint[b][r][fp] = 0;
-            }
-        }
-    }
-
-    for (int r1 = 0; r1 < 7; ++r1) {
-        for (int r2 = 0; r2 < 7; ++r2) {
-            rrc_transitions[r1][r2] = 0;
-        }
-    }
-
-    for (int f1 = 0; f1 < STLB_PTES_PER_BLOCK; ++f1) {
-        for (int f2 = 0; f2 < STLB_PTES_PER_BLOCK; ++f2) {
-            footprint_transitions[f1][f2] = 0;
-        }
-    }
-
-    for (int s1 = 0; s1 < 3; ++s1) {
-        for (int s2 = 0; s2 < 3; ++s2) {
-            fill_source_transitions[s1][s2] = 0;
-        }
-    }
-
-    for (int r = 0; r < 7; ++r) {
-        for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
-            for (int s = 0; s < 3; ++s) {
-                prev_features_to_next_source[r][fp][s] = 0;
-            }
-        }
-    }
-
     total_same_offset_repeat_misses = 0;
     total_diff_offset_repeat_misses = 0;
+    pc_stats.clear();
 }
 
-void SectorTracker::record_miss(uint64_t vpn, bool is_non_compulsory)
+void SectorTracker::record_miss(uint64_t vpn, bool is_non_compulsory, uint64_t ip)
 {
     uint64_t sector_id = get_sector_id(vpn);
     SectorHistory &sh = history_table[sector_id];
@@ -536,8 +506,16 @@ void SectorTracker::record_miss(uint64_t vpn, bool is_non_compulsory)
     sh.total_misses++;
     total_sector_misses++;
 
-    if (sh.total_misses >= 2) {
+    bool is_sector_repeat = (sh.total_misses >= 2);
+    if (is_sector_repeat) {
         total_repeated_sector_miss_events++;
+    }
+
+    if (ip != 0) {
+        pc_stats[ip].total_misses++;
+        if (is_non_compulsory || is_sector_repeat) {
+            pc_stats[ip].repeat_misses++;
+        }
     }
 
     if (is_non_compulsory) {
@@ -578,65 +556,122 @@ void SectorTracker::record_fill_source(uint64_t vpn, uint8_t hit_where)
         if (hit_where == 3) repeated_sectors_llc_events++;
         else if (hit_where == 4) repeated_sectors_dram_events++;
     }
+}
 
-    // If there is a previous completed residency snapshot, record predictive transition:
-    // (previous_RRC_bucket, previous_footprint) -> next_fill_source
-    if (sh.last_residency.valid) {
-        uint32_t prev_rrc_idx = get_rrc_bucket_idx(sh.last_residency.rrc);
-        uint32_t prev_fp_idx = (sh.last_residency.footprint >= 1 && sh.last_residency.footprint <= STLB_PTES_PER_BLOCK)
-                                ? (sh.last_residency.footprint - 1) : 0;
-        uint32_t next_src_idx = hit_where - 2;
-        prev_features_to_next_source[prev_rrc_idx][prev_fp_idx][next_src_idx]++;
+void SectorTracker::record_eviction_footprint(uint64_t sector_tag, uint8_t leaf_source, uint32_t footprint, uint64_t ip)
+{
+    if (footprint < 1 || footprint > STLB_PTES_PER_BLOCK) return;
+    uint32_t fp_idx = footprint - 1;
+
+    int src_idx = 0; // 0 = All/Other
+    if (leaf_source == 2) src_idx = 1;      // L2
+    else if (leaf_source == 3) src_idx = 2; // LLC
+    else if (leaf_source == 4) src_idx = 3; // DRAM
+
+    if (ip != 0) {
+        pc_stats[ip].total_evictions++;
+        pc_stats[ip].fill_level_evictions[0]++;
+        pc_stats[ip].fp_by_fill_level[0][fp_idx]++;
+        if (src_idx > 0) {
+            pc_stats[ip].fill_level_evictions[src_idx]++;
+            pc_stats[ip].fp_by_fill_level[src_idx][fp_idx]++;
+        }
+    }
+
+    // Overall eviction footprint by fill source
+    eviction_footprint_all[0][fp_idx]++;
+    if (src_idx > 0) {
+        eviction_footprint_all[src_idx][fp_idx]++;
+    }
+
+    // Check repeat misses for this sector in history_table
+    auto it = history_table.find(sector_tag);
+    if (it != history_table.end()) {
+        uint64_t m = it->second.total_misses;
+        // Cumulative repeated sectors for >=2 and >=3
+        // Index 0: >= 2, Index 1: >= 3
+        if (m >= 2) {
+            eviction_footprint_repeated[0][0][fp_idx]++;
+            if (src_idx > 0) eviction_footprint_repeated[0][src_idx][fp_idx]++;
+        }
+        if (m >= 3) {
+            eviction_footprint_repeated[1][0][fp_idx]++;
+            if (src_idx > 0) eviction_footprint_repeated[1][src_idx][fp_idx]++;
+        }
     }
 }
 
-void SectorTracker::record_completed_residency(uint64_t sector_tag, uint32_t rrc, uint32_t footprint, uint8_t fill_source)
+PCAnalysisResults SectorTracker::analyze_pc_stats() const
 {
-    if (fill_source < 2 || fill_source > 4) return;
-    if (footprint < 1 || footprint > STLB_PTES_PER_BLOCK) return;
+    PCAnalysisResults res;
+    res.all_pc_list.reserve(pc_stats.size());
 
-    SectorHistory &sh = history_table[sector_tag];
-    const uint32_t bound_idx = fill_source - 2; // 0: L2, 1: LLC, 2: DRAM
-    const uint32_t rrc_idx = get_rrc_bucket_idx(rrc);
-    const uint32_t fp_idx = footprint - 1;
-
-    // Condition 1: repeat2 (sector has experienced >= 2 STLB misses)
-    if (sh.total_misses >= 2) {
-        repeat2_rrc_footprint[bound_idx][rrc_idx][fp_idx]++;
+    for (const auto &kv : pc_stats) {
+        LocalPCRecord rec;
+        rec.pc = kv.first;
+        rec.total_misses = kv.second.total_misses;
+        rec.repeat_misses = kv.second.repeat_misses;
+        rec.total_evictions = kv.second.total_evictions;
+        for (int s = 0; s < 4; ++s) {
+            rec.fill_level_evictions[s] = kv.second.fill_level_evictions[s];
+            uint64_t max_ev = 0;
+            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+                rec.fp_by_fill_level[s][fp] = kv.second.fp_by_fill_level[s][fp];
+                if (rec.fp_by_fill_level[s][fp] > max_ev) {
+                    max_ev = rec.fp_by_fill_level[s][fp];
+                    rec.dominant_fp[s] = fp + 1;
+                }
+            }
+        }
+        res.all_pc_list.push_back(rec);
     }
 
-    // Condition 2: repeat3 (sector has experienced >= 3 STLB misses)
-    if (sh.total_misses >= 3) {
-        repeat3_rrc_footprint[bound_idx][rrc_idx][fp_idx]++;
+    for (const auto &rec : res.all_pc_list) {
+        if (rec.total_misses >= 2 || rec.repeat_misses >= 1) {
+            res.repeating_pc_list.push_back(rec);
+        }
     }
 
-    // Condition 3: expensive_repeat2 (at least 2 expensive fills)
-    if (sh.expensive_misses >= 2) {
-        expensive_repeat2_rrc_footprint[bound_idx][rrc_idx][fp_idx]++;
-    }
+    std::sort(res.repeating_pc_list.begin(), res.repeating_pc_list.end(), [](const LocalPCRecord &a, const LocalPCRecord &b) {
+        if (a.repeat_misses != b.repeat_misses)
+            return a.repeat_misses > b.repeat_misses;
+        if (a.total_misses != b.total_misses)
+            return a.total_misses > b.total_misses;
+        if (a.total_evictions != b.total_evictions)
+            return a.total_evictions > b.total_evictions;
+        return a.pc < b.pc;
+    });
 
-    // Condition 4: expensive_repeat3 (at least 3 expensive fills)
-    if (sh.expensive_misses >= 3) {
-        expensive_repeat3_rrc_footprint[bound_idx][rrc_idx][fp_idx]++;
-    }
+    size_t n_rep = res.repeating_pc_list.size();
+    res.n10 = std::min((size_t)10, n_rep);
+    res.n15 = std::min((size_t)15, n_rep);
+    res.n30 = std::min((size_t)30, n_rep);
 
-    // Behavioral persistence transitions across residencies
-    if (sh.last_residency.valid) {
-        uint32_t prev_rrc_idx = get_rrc_bucket_idx(sh.last_residency.rrc);
-        uint32_t prev_fp_idx = (sh.last_residency.footprint >= 1 && sh.last_residency.footprint <= STLB_PTES_PER_BLOCK)
-                                ? (sh.last_residency.footprint - 1) : 0;
-        uint32_t prev_src_idx = sh.last_residency.fill_source - 2;
+    auto compute_cat_stats = [&](const std::string &name, const std::vector<LocalPCRecord> &list, size_t count) -> PCCatStats {
+        PCCatStats cs;
+        cs.name = name;
+        cs.total_pcs = count;
+        for (size_t i = 0; i < count; ++i) {
+            const auto &rec = list[i];
+            for (int s = 0; s < 4; ++s) {
+                if (rec.fill_level_evictions[s] > 0) cs.pcs_with_source[s]++;
+                cs.total_events[s] += rec.fill_level_evictions[s];
+                for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+                    if (rec.fp_by_fill_level[s][fp] > 0) cs.pcs_obs_fp[s][fp]++;
+                    cs.events_fp[s][fp] += rec.fp_by_fill_level[s][fp];
+                }
+            }
+        }
+        return cs;
+    };
 
-        rrc_transitions[prev_rrc_idx][rrc_idx]++;
-        footprint_transitions[prev_fp_idx][fp_idx]++;
-        fill_source_transitions[prev_src_idx][bound_idx]++;
-    }
+    res.cat_list.push_back(compute_cat_stats("All PCs", res.all_pc_list, res.all_pc_list.size()));
+    res.cat_list.push_back(compute_cat_stats("All Repeating PCs", res.repeating_pc_list, n_rep));
+    res.cat_list.push_back(compute_cat_stats("Top 10 Repeating PCs", res.repeating_pc_list, res.n10));
+    res.cat_list.push_back(compute_cat_stats("Top 15 Repeating PCs", res.repeating_pc_list, res.n15));
+    res.cat_list.push_back(compute_cat_stats("Top 30 Repeating PCs", res.repeating_pc_list, res.n30));
 
-    // Update snapshot for this sector
-    sh.last_residency.rrc = rrc;
-    sh.last_residency.footprint = footprint;
-    sh.last_residency.fill_source = fill_source;
-    sh.last_residency.valid = true;
+    return res;
 }
 
 void SectorTracker::print_stats(std::ostream &out, uint32_t cpu) const
@@ -701,60 +736,6 @@ void SectorTracker::print_stats(std::ostream &out, uint32_t cpu) const
             << std::setw(15) << hist_dram[i] << "\n";
     }
 
-    const char* bound_names[3] = {"L2", "LLC", "DRAM"};
-    const char* rrc_labels[7] = {"0", "1", "2", "4", "8", "16", "32"};
-
-    out << "\nRepeat-Conditioned RRC x Footprint Matrices (repeat3):\n";
-    for (int b = 0; b < 3; ++b) {
-        out << "  " << bound_names[b] << "_sector_repeat3_rrc_footprint:\n";
-        for (int r = 0; r < 7; ++r) {
-            out << "    rrc" << rrc_labels[r] << ":";
-            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
-                out << " " << repeat3_rrc_footprint[b][r][fp];
-            }
-            out << "\n";
-        }
-    }
-
-    out << "\nExpensive Repeat-Conditioned RRC x Footprint Matrices (expensive_repeat2):\n";
-    for (int b = 1; b < 3; ++b) { // LLC and DRAM
-        out << "  " << bound_names[b] << "_expensive_repeat2_rrc_footprint:\n";
-        for (int r = 0; r < 7; ++r) {
-            out << "    rrc" << rrc_labels[r] << ":";
-            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
-                out << " " << expensive_repeat2_rrc_footprint[b][r][fp];
-            }
-            out << "\n";
-        }
-    }
-
-    out << "\nBehavioral Persistence - RRC Transitions (rows=prev, cols=curr):\n";
-    for (int r1 = 0; r1 < 7; ++r1) {
-        out << "  prev_rrc" << rrc_labels[r1] << ":";
-        for (int r2 = 0; r2 < 7; ++r2) {
-            out << " " << rrc_transitions[r1][r2];
-        }
-        out << "\n";
-    }
-
-    out << "\nBehavioral Persistence - Footprint Transitions (rows=prev, cols=curr):\n";
-    for (int f1 = 0; f1 < STLB_PTES_PER_BLOCK; ++f1) {
-        out << "  prev_fp" << (f1 + 1) << ":";
-        for (int f2 = 0; f2 < STLB_PTES_PER_BLOCK; ++f2) {
-            out << " " << footprint_transitions[f1][f2];
-        }
-        out << "\n";
-    }
-
-    out << "\nBehavioral Persistence - Fill Source Transitions (rows=prev, cols=curr):\n";
-    for (int s1 = 0; s1 < 3; ++s1) {
-        out << "  prev_" << bound_names[s1] << ":";
-        for (int s2 = 0; s2 < 3; ++s2) {
-            out << " " << fill_source_transitions[s1][s2];
-        }
-        out << "\n";
-    }
-
     // Normal Per-Set Reuse Distance Histogram Table
     const char *norm_bin_labels[NUM_NORMAL_RD_BINS] = {
         "0", "1", "2", "3", "4", "5", "6-7", "8-15", "16-31", "32-63", "64+"
@@ -789,6 +770,78 @@ void SectorTracker::print_stats(std::ostream &out, uint32_t cpu) const
             << std::setw(15) << post_evict_rd_hist[1][i]
             << std::setw(15) << post_evict_rd_hist[2][i]
             << std::setw(15) << post_evict_rd_hist[3][i] << "\n";
+    }
+
+    // STLB Eviction Footprint by Refill Source Table
+    const char* repeat_titles[2] = {
+        ">=2 Repeated Sectors", ">=3 Repeated Sectors"
+    };
+
+    auto print_fp_table = [&](const string &title, const uint64_t mat[4][STLB_PTES_PER_BLOCK]) {
+        out << "\n" << title << ":\n";
+        out << std::setw(12) << "Footprint"
+            << std::setw(15) << "All_Sectors"
+            << std::setw(15) << "L2_Cheap"
+            << std::setw(15) << "LLC_Costly"
+            << std::setw(15) << "DRAM_Costly" << "\n";
+        for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+            out << std::setw(12) << (fp + 1)
+                << std::setw(15) << mat[0][fp]
+                << std::setw(15) << mat[1][fp]
+                << std::setw(15) << mat[2][fp]
+                << std::setw(15) << mat[3][fp] << "\n";
+        }
+    };
+
+    print_fp_table("STLB Eviction Footprint by Refill Source (All Evictions)", eviction_footprint_all);
+    for (int r = 0; r < 2; ++r) {
+        print_fp_table(string("STLB Eviction Footprint by Refill Source (") + repeat_titles[r] + ")", eviction_footprint_repeated[r]);
+    }
+
+    // -------------------------------------------------------------
+    // Combined PC, Fill-Level, and Footprint Characterization
+    // -------------------------------------------------------------
+    auto pca = analyze_pc_stats();
+    const char* src_labels[4] = {"ALL", "L2", "LLC", "DRAM"};
+
+    out << "\nHistogram of Count of PCs Observing Particular Footprint (by Fill Level):\n";
+    out << std::left << std::setw(24) << "Category"
+        << std::setw(8) << "Source" << std::right
+        << std::setw(12) << "PCs_w_Src";
+    for (int fp = 1; fp <= STLB_PTES_PER_BLOCK; ++fp) {
+        out << std::setw(10) << ("Obs_FP" + std::to_string(fp));
+    }
+    out << "\n";
+    for (const auto &cs : pca.cat_list) {
+        for (int s = 0; s < 4; ++s) {
+            out << std::left << std::setw(24) << (s == 0 ? cs.name : "")
+                << std::setw(8) << src_labels[s] << std::right
+                << std::setw(12) << cs.pcs_with_source[s];
+            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+                out << std::setw(10) << cs.pcs_obs_fp[s][fp];
+            }
+            out << "\n";
+        }
+    }
+
+    out << "\nAggregate Eviction Footprint Events by PC Category (by Fill Level):\n";
+    out << std::left << std::setw(24) << "Category"
+        << std::setw(8) << "Source" << std::right
+        << std::setw(16) << "Total_Evictions";
+    for (int fp = 1; fp <= STLB_PTES_PER_BLOCK; ++fp) {
+        out << std::setw(12) << ("FP" + std::to_string(fp) + "_Events");
+    }
+    out << "\n";
+    for (const auto &cs : pca.cat_list) {
+        for (int s = 0; s < 4; ++s) {
+            out << std::left << std::setw(24) << (s == 0 ? cs.name : "")
+                << std::setw(8) << src_labels[s] << std::right
+                << std::setw(16) << cs.total_events[s];
+            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+                out << std::setw(12) << cs.events_fp[s][fp];
+            }
+            out << "\n";
+        }
     }
 
     cost_predictor.print_stats(out, cpu);
@@ -851,72 +904,6 @@ void SectorTracker::print_csv_stats(std::ostream &csv, uint32_t cpu) const
         csv << bin_names[i] << "," << hist_unique[i] << "," << hist_l2[i] << "," << hist_llc[i] << "," << hist_dram[i] << "\n";
     }
 
-    const char* bound_names[3] = {"L2", "LLC", "DRAM"};
-    const char* rrc_labels[7] = {"0", "1", "2", "4", "8", "16", "32"};
-
-    // Repeat-conditioned matrices (repeat2, repeat3, expensive_repeat2, expensive_repeat3)
-    auto print_mat = [&](const string &name, const uint64_t mat[3][7][STLB_PTES_PER_BLOCK], int b_start, int b_end) {
-        for (int b = b_start; b <= b_end; ++b) {
-            csv << name << "_" << bound_names[b] << ",cpu," << cpu << "\n";
-            csv << "rrc";
-            for (int fp = 1; fp <= STLB_PTES_PER_BLOCK; ++fp) csv << "," << fp;
-            csv << "\n";
-            for (int r = 0; r < 7; ++r) {
-                csv << "rrc" << rrc_labels[r];
-                for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
-                    csv << "," << mat[b][r][fp];
-                }
-                csv << "\n";
-            }
-        }
-    };
-
-    print_mat("SECTOR_REPEAT2_RRC_FOOTPRINT", repeat2_rrc_footprint, 0, 2);
-    print_mat("SECTOR_REPEAT3_RRC_FOOTPRINT", repeat3_rrc_footprint, 0, 2);
-    print_mat("SECTOR_EXPENSIVE_REPEAT2_RRC_FOOTPRINT", expensive_repeat2_rrc_footprint, 1, 2);
-    print_mat("SECTOR_EXPENSIVE_REPEAT3_RRC_FOOTPRINT", expensive_repeat3_rrc_footprint, 1, 2);
-
-    // Persistence matrices
-    csv << "SECTOR_RRC_TRANSITIONS,cpu," << cpu << "\n";
-    csv << "prev_rrc";
-    for (int r = 0; r < 7; ++r) csv << ",curr_rrc" << rrc_labels[r];
-    csv << "\n";
-    for (int r1 = 0; r1 < 7; ++r1) {
-        csv << "rrc" << rrc_labels[r1];
-        for (int r2 = 0; r2 < 7; ++r2) csv << "," << rrc_transitions[r1][r2];
-        csv << "\n";
-    }
-
-    csv << "SECTOR_FOOTPRINT_TRANSITIONS,cpu," << cpu << "\n";
-    csv << "prev_fp";
-    for (int fp = 1; fp <= STLB_PTES_PER_BLOCK; ++fp) csv << ",curr_fp" << fp;
-    csv << "\n";
-    for (int f1 = 0; f1 < STLB_PTES_PER_BLOCK; ++f1) {
-        csv << (f1 + 1);
-        for (int f2 = 0; f2 < STLB_PTES_PER_BLOCK; ++f2) csv << "," << footprint_transitions[f1][f2];
-        csv << "\n";
-    }
-
-    csv << "SECTOR_FILL_SOURCE_TRANSITIONS,cpu," << cpu << "\n";
-    csv << "prev_source,curr_l2,curr_llc,curr_dram\n";
-    for (int s1 = 0; s1 < 3; ++s1) {
-        csv << bound_names[s1];
-        for (int s2 = 0; s2 < 3; ++s2) csv << "," << fill_source_transitions[s1][s2];
-        csv << "\n";
-    }
-
-    // Predictive conditional table: (previous_RRC_bucket, previous_footprint) -> next_fill_source
-    csv << "SECTOR_PREV_FEATURES_TO_NEXT_SOURCE,cpu," << cpu << "\n";
-    csv << "prev_rrc,prev_fp,next_l2,next_llc,next_dram\n";
-    for (int r = 0; r < 7; ++r) {
-        for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
-            csv << "rrc" << rrc_labels[r] << "," << (fp + 1)
-                << "," << prev_features_to_next_source[r][fp][0]
-                << "," << prev_features_to_next_source[r][fp][1]
-                << "," << prev_features_to_next_source[r][fp][2] << "\n";
-        }
-    }
-
     // Normal Per-Set Reuse Distance CSV Table
     const char *norm_bin_labels[NUM_NORMAL_RD_BINS] = {
         "0", "1", "2", "3", "4", "5", "6-7", "8-15", "16-31", "32-63", "64+"
@@ -937,6 +924,63 @@ void SectorTracker::print_csv_stats(std::ostream &csv, uint32_t cpu) const
     for (int i = 0; i < NUM_POST_EVICT_RD_BINS; ++i) {
         csv << post_bin_labels[i] << "," << post_evict_rd_hist[0][i] << "," << post_evict_rd_hist[1][i]
             << "," << post_evict_rd_hist[2][i] << "," << post_evict_rd_hist[3][i] << "\n";
+    }
+
+    // STLB Eviction Footprint by Refill Source CSV Tables
+    csv << "STLB_EVICTION_FOOTPRINT_BY_SOURCE_ALL,cpu," << cpu << "\n";
+    csv << "footprint,all_sectors,l2_cheap,llc_costly,dram_costly\n";
+    for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+        csv << (fp + 1) << "," << eviction_footprint_all[0][fp] << "," << eviction_footprint_all[1][fp]
+            << "," << eviction_footprint_all[2][fp] << "," << eviction_footprint_all[3][fp] << "\n";
+    }
+
+    const char* repeat_csv_tags[2] = {
+        "REPEAT_GE2", "REPEAT_GE3"
+    };
+    for (int r = 0; r < 2; ++r) {
+        csv << "STLB_EVICTION_FOOTPRINT_BY_SOURCE_" << repeat_csv_tags[r] << ",cpu," << cpu << "\n";
+        csv << "footprint,all_sectors,l2_cheap,llc_costly,dram_costly\n";
+        for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+            csv << (fp + 1) << "," << eviction_footprint_repeated[r][0][fp] << "," << eviction_footprint_repeated[r][1][fp]
+                << "," << eviction_footprint_repeated[r][2][fp] << "," << eviction_footprint_repeated[r][3][fp] << "\n";
+        }
+    }
+
+    // -------------------------------------------------------------
+    // PC, Fill-Level, and Footprint CSV Tables
+    // -------------------------------------------------------------
+    auto pca = analyze_pc_stats();
+    const char* src_labels[4] = {"ALL", "L2", "LLC", "DRAM"};
+    const char* cat_csv_names[5] = {
+        "All_PCs", "All_Repeating_PCs", "Top_10_Repeating", "Top_15_Repeating", "Top_30_Repeating"
+    };
+
+    csv << "PC_FILL_LEVEL_FOOTPRINT_HISTOGRAM_UNIQUE_PCS,cpu," << cpu << "\n";
+    csv << "category,source,pcs_with_source";
+    for (int fp = 1; fp <= STLB_PTES_PER_BLOCK; ++fp) csv << ",fp" << fp;
+    csv << "\n";
+    for (size_t c = 0; c < pca.cat_list.size(); ++c) {
+        for (int s = 0; s < 4; ++s) {
+            csv << cat_csv_names[c] << "," << src_labels[s] << "," << pca.cat_list[c].pcs_with_source[s];
+            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+                csv << "," << pca.cat_list[c].pcs_obs_fp[s][fp];
+            }
+            csv << "\n";
+        }
+    }
+
+    csv << "PC_FILL_LEVEL_FOOTPRINT_HISTOGRAM_EVENTS,cpu," << cpu << "\n";
+    csv << "category,source,total_events";
+    for (int fp = 1; fp <= STLB_PTES_PER_BLOCK; ++fp) csv << ",fp" << fp;
+    csv << "\n";
+    for (size_t c = 0; c < pca.cat_list.size(); ++c) {
+        for (int s = 0; s < 4; ++s) {
+            csv << cat_csv_names[c] << "," << src_labels[s] << "," << pca.cat_list[c].total_events[s];
+            for (int fp = 0; fp < STLB_PTES_PER_BLOCK; ++fp) {
+                csv << "," << pca.cat_list[c].events_fp[s][fp];
+            }
+            csv << "\n";
+        }
     }
 
     cost_predictor.print_csv_stats(csv, cpu);

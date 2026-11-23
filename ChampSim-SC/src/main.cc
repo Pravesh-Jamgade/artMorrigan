@@ -1069,7 +1069,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 			ooo_cpu[cpu].STLB.vpn_history.insert(unique_vpage);
 			ooo_cpu[cpu].STLB.stlb_compulsory_misses++;
 		}
-		ooo_cpu[cpu].STLB.sector_tracker.record_miss(unique_vpage, is_non_compulsory);
+		ooo_cpu[cpu].STLB.sector_tracker.record_miss(unique_vpage, is_non_compulsory, ip);
 	}
 
 	// smart random number generator
