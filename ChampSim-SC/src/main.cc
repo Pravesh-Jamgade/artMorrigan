@@ -1228,11 +1228,11 @@ void issue_ptw_traffic_packet(uint32_t cpu, uint64_t address, uint64_t instr_id,
 	packet.traffic_only = 1;
 	packet.traffic_target_fill_level = target_fill_level;
 	packet.ptw_level = ptw_level;
-	packet.fill_level = (PTW_START_LEVEL == 1) ? FILL_L1 : FILL_L2;
-	packet.fill_l1d = (PTW_START_LEVEL == 1) ? 1 : 0;
+	packet.fill_level = (knob_ptw_start_level == 1) ? FILL_L1 : FILL_L2;
+	packet.fill_l1d = (knob_ptw_start_level == 1) ? 1 : 0;
 	packet.event_cycle = current_core_cycle[cpu];
 
-	CACHE &start_cache = (PTW_START_LEVEL == 1) ? ooo_cpu[cpu].L1D : ooo_cpu[cpu].L2C;
+	CACHE &start_cache = (knob_ptw_start_level == 1) ? ooo_cpu[cpu].L1D : ooo_cpu[cpu].L2C;
 	start_cache.add_rq(&packet);
 }
 
@@ -1495,7 +1495,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 		uint64_t lamp_ppn = 0;
 		uint8_t lamp_hit_where = 0;
 		uint64_t lamp_arch_lat = UINT64_MAX;
-		uint64_t l1_probe_lat = (PTW_START_LEVEL == 1) ? L1D_LATENCY : 0;          // L1D probe latency paid when PTW starts from L1
+		uint64_t l1_probe_lat = (knob_ptw_start_level == 1) ? L1D_LATENCY : 0;          // L1D probe latency paid when PTW starts from L1
 		bool ptw_canceled_early = false;                                           // True if LAMP completes and cancels an upper PTW level (lvl >= 1)
 		int ptw_cancel_lvl = -1;                                                   // Upper PTW level (3=PML4, 2=PDP, 1=PD) where PTW was canceled
 
@@ -1519,7 +1519,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 			// Instantiate shared transaction linking LAMP_PATH and PTW_PATH
 			tx = lamp_system.start_transaction(cpu, instr_id, va, unique_vpage, ip, type, is_itlb,
 				knob_stlb ? IS_STLB : (is_itlb ? IS_ITLB : IS_DTLB));
-			// Probe leaf PTE (lvl == 0) in L1D (if PTW_START_LEVEL == 1), L2C, and LLC (never DRAM)
+			// Probe leaf PTE (lvl == 0) in L1D (if knob_ptw_start_level == 1), L2C, and LLC (never DRAM)
 			lamp_found = lamp_system.lookup_leaf_cache(cpu, unique_vpage, lamp_ppn, lamp_hit_where);
 			if (lamp_found) {
 				if (lamp_hit_where == 1) {
@@ -1543,9 +1543,9 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 					stats_side.lamp_miss++;                                        // Leaf-PTE block absent from L1D/L2C/LLC (stops at LLC, never DRAM)
 				tx->lamp_usable = false;
 				tx->lamp_ready_cycle = UINT64_MAX;
-				// Record LAMP's cycle-0 parallel probe misses across L1D (if PTW_START_LEVEL == 1), L2C, and LLC
+				// Record LAMP's cycle-0 parallel probe misses across L1D (if knob_ptw_start_level == 1), L2C, and LLC
 				// (the subsequent PTW walk to DRAM will record PTW's own lvl == 0 accesses below)
-				if (PTW_START_LEVEL == 1)
+				if (knob_ptw_start_level == 1)
 					record_translation_cache_access(ooo_cpu[cpu].L1D, false);
 				record_translation_cache_access(ooo_cpu[cpu].L2C, false);
 				record_translation_cache_access(uncore.LLC, false);
@@ -1586,7 +1586,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 							ptw_cancel_lvl = lvl;
 						}
 						// Compute what this upper level's latency would have been (read-only) for PTW latency histograms
-						int ro_l1 = (PTW_START_LEVEL == 1) ? ooo_cpu[cpu].L1D.check_hit(&search_packet) : -1;
+						int ro_l1 = (knob_ptw_start_level == 1) ? ooo_cpu[cpu].L1D.check_hit(&search_packet) : -1;
 						if (ro_l1 >= 0) {
 							arch_ptw_cstall += l1_probe_lat;
 						} else {
@@ -1601,7 +1601,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 					}
 
 					set = ooo_cpu[cpu].L1D.get_set(addr >> LOG2_BLOCK_SIZE);
-					way_read = PTW_START_LEVEL == 1 ? ooo_cpu[cpu].L1D.check_hit(&search_packet) : -1;
+					way_read = knob_ptw_start_level == 1 ? ooo_cpu[cpu].L1D.check_hit(&search_packet) : -1;
 
 					if (way_read >= 0) {
 						record_translation_cache_access(ooo_cpu[cpu].L1D, true);
@@ -1616,7 +1616,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 						cstall += l1_probe_lat;
 						arch_ptw_cstall += l1_probe_lat;
 					} else {
-						if (PTW_START_LEVEL == 1)
+						if (knob_ptw_start_level == 1)
 							record_translation_cache_access(ooo_cpu[cpu].L1D, false);
 						cstall += l1_probe_lat;
 						arch_ptw_cstall += l1_probe_lat;
@@ -1636,7 +1636,7 @@ VA_TO_PA_RESULT va_to_pa(uint32_t cpu, uint64_t instr_id, uint64_t va, uint64_t 
 							continue;
 						}
 
-						if (!magic && PTW_START_LEVEL == 1) {
+						if (!magic && knob_ptw_start_level == 1) {
 							uint32_t l1_set = set;
 							way_fill = ooo_cpu[cpu].L1D.find_victim(cpu, instr_id, l1_set, ooo_cpu[cpu].L1D.block[l1_set], ip, addr, type);
 							// LAMP: If a leaf-PTE cache line fill (lvl == 0) in L1D (when PTW_START_LEVEL == 1) displaces a valid non-PTE data block,
@@ -2093,17 +2093,17 @@ int mmu_cache_prefetch_search(uint32_t cpu, uint64_t vpage, int swap, uint64_t i
 				search_packet.cpu = cpu;
 
 				set = ooo_cpu[cpu].L1D.get_set(addr >> LOG2_BLOCK_SIZE);
-				way_read = PTW_START_LEVEL == 1 ? ooo_cpu[cpu].L1D.check_hit(&search_packet) : -1;
+				way_read = knob_ptw_start_level == 1 ? ooo_cpu[cpu].L1D.check_hit(&search_packet) : -1;
 
 				if (way_read >= 0) {
 					record_translation_cache_access(ooo_cpu[cpu].L1D, true);
 					ooo_cpu[cpu].L1D.mark_translation_access(set, way_read, addr, stat_idx);
 					if (lvl != 0 || iflag) ooo_cpu[cpu].STLB.pagetable_mr_hit_ratio[stat_idx][0]++;
-					cstall += PTW_START_LEVEL == 1 ? L1D_LATENCY : 0;
+					cstall += knob_ptw_start_level == 1 ? L1D_LATENCY : 0;
 				} else {
-					if (PTW_START_LEVEL == 1)
+					if (knob_ptw_start_level == 1)
 						record_translation_cache_access(ooo_cpu[cpu].L1D, false);
-					cstall += PTW_START_LEVEL == 1 ? L1D_LATENCY : 0;
+					cstall += knob_ptw_start_level == 1 ? L1D_LATENCY : 0;
 					
 					set = ooo_cpu[cpu].L2C.get_set(addr >> LOG2_BLOCK_SIZE);
 					way_read = ooo_cpu[cpu].L2C.check_hit(&search_packet);
@@ -2205,6 +2205,8 @@ int main(int argc, char** argv)
 			{"realistic_ptw", optional_argument, 0, 'R'}, // --realistic_ptw[=0|1]
 			{"enable_realistic_ptw", no_argument, 0, 'R'},
 			{"disable_realistic_ptw", no_argument, 0, 'r'},
+			{"ptw_start_level", required_argument, 0, 'P'},
+			{"ptw_start_lvl", required_argument, 0, 'P'},
 			{"debug_ptw", optional_argument, 0, 'D'},
 			{"debug_packet", optional_argument, 0, 'D'},
 			{"debug_cache", optional_argument, 0, 'C'},
@@ -2329,6 +2331,16 @@ int main(int argc, char** argv)
 			case 'r': // Realistic PTW disable flag (--disable_realistic_ptw)
 				knob_realistic_ptw = 0;
 				break;
+			case 'P': // PTW & LAMP start cache level (-ptw_start_level, --ptw_start_level, -ptw_start_lvl)
+				if (strcasecmp(optarg, "l1") == 0 || strcasecmp(optarg, "l1d") == 0 || strcmp(optarg, "1") == 0)
+					knob_ptw_start_level = 1;
+				else if (strcasecmp(optarg, "l2") == 0 || strcasecmp(optarg, "l2c") == 0 || strcmp(optarg, "2") == 0)
+					knob_ptw_start_level = 2;
+				else {
+					cerr << "Invalid --ptw_start_level (expected 1, 2, l1, or l2): " << optarg << endl;
+					return 1;
+				}
+				break;
 			case 'D': // Debug PTW & packet tracing flag (--debug_ptw)
 				if (optarg) knob_debug_ptw = (atoi(optarg) != 0);
 				else if (optind < argc && (strcmp(argv[optind], "0") == 0 || strcmp(argv[optind], "1") == 0))
@@ -2372,7 +2384,7 @@ int main(int argc, char** argv)
 	cout << "log2_page_size: " << LOG2_PAGE_SIZE << endl;
 	cout << "block_size: " << BLOCK_SIZE << endl;
 	cout << "log2_block_size: " << LOG2_BLOCK_SIZE << endl;
-	cout << "ptw_start_level: " << PTW_START_LEVEL << endl;
+	cout << "ptw_start_level: " << (uint32_t)knob_ptw_start_level << endl;
 	cout << "itlb_set: " << ITLB_SET << endl;
 	cout << "itlb_way: " << ITLB_WAY << endl;
 	cout << "itlb_latency: " << ITLB_LATENCY << endl;

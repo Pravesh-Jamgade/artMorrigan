@@ -983,6 +983,10 @@ void CACHE::handle_fill()
 						sim_trans_access[read_cpu][RQ.entry[index].trans_sub_type]++;
 					}
 
+					if (cache_type == IS_L1D) RQ.entry[index].hit_where = 1;
+					else if (cache_type == IS_L2C) RQ.entry[index].hit_where = 2;
+					else if (cache_type == IS_LLC) RQ.entry[index].hit_where = 3;
+
 					// check fill level
 					if (RQ.entry[index].fill_level < fill_level) {
 
@@ -1036,6 +1040,10 @@ void CACHE::handle_fill()
 						ACCESS[TRANSLATION]++;
 						if (knob_realistic_ptw) {
 							lamp_system.on_lamp_miss(read_cpu, RQ.entry[index].trans_id);
+							for (uint64_t mid : RQ.entry[index].merged_trans_ids) {
+								if (mid != 0 && mid != RQ.entry[index].trans_id)
+									lamp_system.on_lamp_miss(read_cpu, mid);
+							}
 						}
 						RQ.remove_queue(&RQ.entry[index]);
 						reads_available_this_cycle--;
@@ -1081,8 +1089,13 @@ void CACHE::handle_fill()
 						{
 							add_mshr(&RQ.entry[index]);
 
-							if (lower_level)
+							if (lower_level) {
+								if (RQ.entry[index].trans_sub_type == TRANS_SUBTYPE_LAMP && read_cpu < lamp_system.stats.size()) {
+									if (cache_type == IS_L1D) lamp_system.stats[read_cpu].lamp_extra_l2_accesses++;
+									else if (cache_type == IS_L2C) lamp_system.stats[read_cpu].lamp_extra_llc_accesses++;
+								}
 								lower_level->add_rq(&RQ.entry[index]);
+							}
 							else {
 								if (cache_type == IS_STLB || cache_type == IS_ITLB || cache_type == IS_DTLB) {
 									handle_translation_miss(index);
@@ -1191,11 +1204,27 @@ void CACHE::handle_fill()
 							if (MSHR.entry[mshr_index].type == PREFETCH) {
 								uint8_t  prior_returned = MSHR.entry[mshr_index].returned;
 								uint64_t prior_event_cycle = MSHR.entry[mshr_index].event_cycle;
+								uint8_t  prior_hit_where = MSHR.entry[mshr_index].hit_where;
+								auto     prior_merged_tids = MSHR.entry[mshr_index].merged_trans_ids;
+								uint64_t prior_trans_id = MSHR.entry[mshr_index].trans_id;
+								uint8_t  prior_is_ptw = MSHR.entry[mshr_index].is_ptw;
+								uint8_t  prior_sub_type = MSHR.entry[mshr_index].trans_sub_type;
 								MSHR.entry[mshr_index] = RQ.entry[index];
 
 								// in case request is already returned, we should keep event_cycle and retunred variables
 								MSHR.entry[mshr_index].returned = prior_returned;
 								MSHR.entry[mshr_index].event_cycle = prior_event_cycle;
+								if (prior_hit_where != 0)
+									MSHR.entry[mshr_index].hit_where = prior_hit_where;
+								if (MSHR.entry[mshr_index].trans_id == 0 && prior_trans_id != 0) {
+									MSHR.entry[mshr_index].trans_id = prior_trans_id;
+									MSHR.entry[mshr_index].is_ptw = prior_is_ptw;
+									MSHR.entry[mshr_index].trans_sub_type = prior_sub_type;
+								}
+								for (uint64_t mid : prior_merged_tids) {
+									if (mid != 0 && mid != MSHR.entry[mshr_index].trans_id)
+										MSHR.entry[mshr_index].merged_trans_ids.push_back(mid);
+								}
 							}
 
 							MSHR_MERGED[stat_type(RQ.entry[index])]++;
@@ -1515,9 +1544,9 @@ void CACHE::handle_fill()
 		if (!victim.valid)
 			return;
 
-		// LAMP: If an L1D (when PTW_START_LEVEL == 1), L2C, or LLC cache block being evicted holds a VA-tagged leaf-PTE line,
+		// LAMP: If an L1D (when knob_ptw_start_level == 1), L2C, or LLC cache block being evicted holds a VA-tagged leaf-PTE line,
 		// increment the core's leaf-PTE eviction counter (lamp_pte_evictions)
-		if ((cache_type == IS_L2C || cache_type == IS_LLC || (PTW_START_LEVEL == 1 && cache_type == IS_L1D)) && victim.is_leaf_pte) {
+		if ((cache_type == IS_L2C || cache_type == IS_LLC || (knob_ptw_start_level == 1 && cache_type == IS_L1D)) && victim.is_leaf_pte) {
 			if (victim.cpu < lamp_system.stats.size())
 				lamp_system.stats[victim.cpu].lamp_pte_evictions++;
 		}

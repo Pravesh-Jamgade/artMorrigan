@@ -12,6 +12,8 @@ uint8_t knob_lamp = DEFAULT_LAMP;
 uint8_t knob_stlb = DEFAULT_STLB;
 // knob_realistic_ptw: 1 = realistic queue-based PTW mode; 0 = direct lookup PTW mode
 uint8_t knob_realistic_ptw = DEFAULT_REALISTIC_PTW;
+// knob_ptw_start_level: 1 = L1D cache, 2 = L2C cache (start cache level for both PTW and LAMP)
+uint8_t knob_ptw_start_level = PTW_START_LEVEL;
 // knob_debug_ptw: 1 = print verbose packet-level tracing for realistic PTW & LAMP packets
 uint8_t knob_debug_ptw = 0;
 uint8_t knob_debug_cache = 0;
@@ -80,6 +82,7 @@ void LampSystem::init(uint32_t num_cpus)
     stats.clear();                   // Clear any existing per-core statistics vector
     stats.resize(num_cpus);          // Allocate one LampCoreStats struct per simulated CPU core
     active_transactions.clear();     // Clear in-flight translation transaction table
+    active_trans_count.assign(num_cpus, 0); // Reset per-core active transaction counters
     completed_trans_history.clear(); // Clear completed transaction history table
     load_miss_start_cycle.clear();   // Clear load translation miss start-cycle map
     ifetch_miss_start_cycle.clear(); // Clear instruction-fetch translation miss start-cycle map
@@ -218,8 +221,8 @@ bool LampSystem::lookup_leaf_cache(uint32_t cpu, uint64_t vpn, uint64_t &ppn, ui
     // Derive unified leaf-PTE cache line address, VA group tag (VPN >> 3), and intra-line offset (VPN & 7)
     get_leaf_pte_info(cpu, vpn, pte_group, pte_offset, cr3, pte_byte_addr, cl_addr, leaf_ptw);
 
-    // 0. If PTW starts from L1 (PTW_START_LEVEL == 1), probe L1D Cache first for a matching VA-tagged leaf-PTE block
-    if (PTW_START_LEVEL == 1) {
+    // 0. If PTW starts from L1 (knob_ptw_start_level == 1), probe L1D Cache first for a matching VA-tagged leaf-PTE block
+    if (knob_ptw_start_level == 1) {
         stats[cpu].lamp_extra_l1_accesses++;               // Count this LAMP probe access sent to the L1D cache
         CACHE &l1 = ooo_cpu[cpu].L1D;
         uint32_t l1_set = l1.get_set(cl_addr);             // Index L1D cache set using the leaf-PTE cache line address
@@ -381,8 +384,8 @@ void LampSystem::fill_leaf_cache(uint32_t cpu, uint64_t vpn, uint64_t ppn, uint8
         }
     }
 
-    // 3. If PTW starts from L1 (PTW_START_LEVEL == 1), update the leaf PTE cache block in L1D if resident
-    if (PTW_START_LEVEL == 1) {
+    // 3. If PTW starts from L1 (knob_ptw_start_level == 1), update the leaf PTE cache block in L1D if resident
+    if (knob_ptw_start_level == 1) {
         CACHE &l1 = ooo_cpu[cpu].L1D;
         uint32_t l1_set = l1.get_set(cl_addr);         // Locate L1D set where va_to_pa installed the leaf PTE line
         for (uint32_t w = 0; w < l1.NUM_WAY; ++w) {
@@ -412,7 +415,7 @@ void LampSystem::fill_leaf_cache(uint32_t cpu, uint64_t vpn, uint64_t ppn, uint8
 }
 
 // invalidate_leaf_cache: Handles page unmapping or context switches
-// Invalidates the PTE entry from L1D (when PTW_START_LEVEL == 1), L2, and LLC cache lines.
+// Invalidates the PTE entry from L1D (when knob_ptw_start_level == 1), L2, and LLC cache lines.
 void LampSystem::invalidate_leaf_cache(uint32_t cpu, uint64_t vpn)
 {
     uint64_t pte_group = 0, cr3 = 0, pte_byte_addr = 0, cl_addr = 0;
@@ -421,8 +424,8 @@ void LampSystem::invalidate_leaf_cache(uint32_t cpu, uint64_t vpn)
     // Compute the unified cache line address and intra-line offset for the unmapped VPN
     get_leaf_pte_info(cpu, vpn, pte_group, pte_offset, cr3, pte_byte_addr, cl_addr, leaf_ptw);
 
-    // Invalidate the specific PTE slot in L1D if PTW_START_LEVEL == 1 and the leaf-PTE block is present
-    if (PTW_START_LEVEL == 1) {
+    // Invalidate the specific PTE slot in L1D if knob_ptw_start_level == 1 and the leaf-PTE block is present
+    if (knob_ptw_start_level == 1) {
         CACHE &l1 = ooo_cpu[cpu].L1D;
         uint32_t l1_set = l1.get_set(cl_addr);
         for (uint32_t w = 0; w < l1.NUM_WAY; ++w) {
@@ -610,6 +613,9 @@ void LampSystem::start_realistic_walk(uint32_t cpu, uint64_t instr_id, uint64_t 
 
     uint64_t id = next_trans_id++;
     TranslationTransaction &tx = active_transactions[id];
+    if (cpu < active_trans_count.size()) {
+        active_trans_count[cpu]++;
+    }
     tx.trans_id = id;
     tx.cpu = cpu;
     tx.instr_id = instr_id;
@@ -656,7 +662,12 @@ void LampSystem::start_realistic_walk(uint32_t cpu, uint64_t instr_id, uint64_t 
 
 void LampSystem::operate_ptw(uint32_t cpu)
 {
-    CACHE &start_cache = (PTW_START_LEVEL == 1) ? ooo_cpu[cpu].L1D : ooo_cpu[cpu].L2C;
+    if (active_transactions.empty())
+        return;
+    if (cpu < active_trans_count.size() && active_trans_count[cpu] == 0)
+        return;
+
+    CACHE &start_cache = (knob_ptw_start_level == 1) ? ooo_cpu[cpu].L1D : ooo_cpu[cpu].L2C;
 
     std::vector<uint64_t> to_clean;
     for (auto &pair : active_transactions) {
@@ -664,9 +675,7 @@ void LampSystem::operate_ptw(uint32_t cpu)
         if (tx.cpu != cpu) continue;
 
         if (tx.state != STATE_PENDING) {
-            if (!tx.ptw_pkt_inflight && !tx.lamp_pkt_inflight && !tx.ptw_needs_issue && !tx.lamp_needs_issue) {
-                to_clean.push_back(tx.trans_id);
-            }
+            to_clean.push_back(tx.trans_id);
             continue;
         }
 
@@ -686,8 +695,8 @@ void LampSystem::operate_ptw(uint32_t cpu)
             lamp_pkt.lamp_no_dram = 1; // Prohibited from DRAM
             lamp_pkt.ptw_level = tx.walk_depth - 1;    // Leaf PTE level
             lamp_pkt.trans_id = tx.trans_id;
-            lamp_pkt.fill_level = (PTW_START_LEVEL == 1) ? FILL_L1 : FILL_L2;
-            lamp_pkt.fill_l1d = (PTW_START_LEVEL == 1) ? 1 : 0;
+            lamp_pkt.fill_level = (knob_ptw_start_level == 1) ? FILL_L1 : FILL_L2;
+            lamp_pkt.fill_l1d = (knob_ptw_start_level == 1) ? 1 : 0;
             lamp_pkt.event_cycle = current_core_cycle[cpu];
 
             int res = start_cache.add_rq(&lamp_pkt);
@@ -696,7 +705,7 @@ void LampSystem::operate_ptw(uint32_t cpu)
             } else {
                 tx.lamp_needs_issue = false;
                 tx.lamp_pkt_inflight = true;
-                if (PTW_START_LEVEL == 1) stats[cpu].lamp_extra_l1_accesses++;
+                if (knob_ptw_start_level == 1) stats[cpu].lamp_extra_l1_accesses++;
                 else stats[cpu].lamp_extra_l2_accesses++;
                 if (knob_debug_cache) {
                     print_cache_activity(lamp_pkt.event_cycle, current_core_cycle[cpu],
@@ -726,8 +735,8 @@ void LampSystem::operate_ptw(uint32_t cpu)
             ptw_pkt.lamp_no_dram = 0;
             ptw_pkt.ptw_level = stat_idx;
             ptw_pkt.trans_id = tx.trans_id;
-            ptw_pkt.fill_level = (PTW_START_LEVEL == 1) ? FILL_L1 : FILL_L2;
-            ptw_pkt.fill_l1d = (PTW_START_LEVEL == 1) ? 1 : 0;
+            ptw_pkt.fill_level = (knob_ptw_start_level == 1) ? FILL_L1 : FILL_L2;
+            ptw_pkt.fill_l1d = (knob_ptw_start_level == 1) ? 1 : 0;
             ptw_pkt.event_cycle = current_core_cycle[cpu];
 
             int res = start_cache.add_rq(&ptw_pkt);
@@ -802,6 +811,10 @@ void LampSystem::on_translation_packet_return(PACKET *packet, uint8_t cache_type
         }
         else if (packet->trans_sub_type == TRANS_SUBTYPE_PTW) {
             tx->ptw_pkt_inflight = false;
+            int stat_idx = (tx->walk_depth - 1) - tx->current_ptw_lvl;
+            if (stat_idx >= 0 && stat_idx < 4 && hit_where >= 1 && hit_where <= 4) {
+                ooo_cpu[cpu].STLB.pagetable_mr_hit_ratio[stat_idx][hit_where - 1]++;
+            }
             if (tx->current_ptw_lvl > 0) {
                 uint64_t vpage = tx->vpn;
                 uint64_t log2_ptes = lg2(PAGE_SIZE / 8);
@@ -912,6 +925,9 @@ void LampSystem::complete_realistic_transaction(TranslationTransaction *tx, Tran
         return; // Atomic single-completion invariant
 
     uint32_t cpu = tx->cpu;
+    if (cpu < active_trans_count.size() && active_trans_count[cpu] > 0) {
+        active_trans_count[cpu]--;
+    }
     bool is_itlb = tx->is_instruction;
     LampSideStats &stats_side = is_itlb ? stats[cpu].itlb : stats[cpu].dtlb;
     uint64_t lat = (current_core_cycle[cpu] >= tx->trigger_cycle) ? (current_core_cycle[cpu] - tx->trigger_cycle) : 0;
@@ -923,7 +939,7 @@ void LampSystem::complete_realistic_transaction(TranslationTransaction *tx, Tran
     tx->lamp_needs_issue = false;
 
     if (knob_debug_ptw) {
-        print_cache_return(current_core_cycle[cpu], current_core_cycle[cpu],
+        print_cache_return(tx->trigger_cycle, current_core_cycle[cpu],
                            "cpu" + to_string(cpu) + "_PTW",
                            tx->pa, tx->va, tx->instr_id,
                            (winner == WINNER_LAMP ? "LAMP" : "PTW"), "completed");
@@ -935,6 +951,8 @@ void LampSystem::complete_realistic_transaction(TranslationTransaction *tx, Tran
         if (tx->winner_hit_where == 1) stats_side.lamp_l1_hit++;
         else if (tx->winner_hit_where == 2) stats_side.lamp_l2_hit++;
         else if (tx->winner_hit_where == 3) stats_side.lamp_llc_hit++;
+        else if (knob_ptw_start_level == 1) stats_side.lamp_l1_hit++;
+        else stats_side.lamp_l2_hit++;
 
         stats_side.ptw_cancel_count++;
         int mapped_mmu_idx = (tx->walk_depth - 1) - tx->current_ptw_lvl;
@@ -982,7 +1000,9 @@ void LampSystem::complete_realistic_transaction(TranslationTransaction *tx, Tran
 
     fill_leaf_cache(cpu, tx->vpn, tx->pa >> LOG2_PAGE_SIZE, tx->winner_hit_where);
     completed_trans_history[tx->trans_id] = current_core_cycle[cpu];
+    uint64_t tid_to_erase = tx->trans_id;
     wake_tlb_mshr(tx);
+    active_transactions.erase(tid_to_erase);
 }
 
 void LampSystem::wake_tlb_mshr(TranslationTransaction *tx)
@@ -1014,41 +1034,40 @@ void LampSystem::wake_tlb_mshr(TranslationTransaction *tx)
 
 void LampSystem::cancel_path_requests(uint32_t cpu, uint64_t trans_id, uint8_t sub_type_to_cancel)
 {
-    CACHE &start_cache = (PTW_START_LEVEL == 1) ? ooo_cpu[cpu].L1D : ooo_cpu[cpu].L2C;
-    for (uint32_t i = 0; i < start_cache.RQ.SIZE; i++) {
-        if (start_cache.RQ.entry[i].trans_id == trans_id && start_cache.RQ.entry[i].trans_sub_type == sub_type_to_cancel) {
-            bool has_other = false;
-            uint64_t next_tid = 0;
-            for (size_t m = 0; m < start_cache.RQ.entry[i].merged_trans_ids.size(); ++m) {
-                uint64_t mid = start_cache.RQ.entry[i].merged_trans_ids[m];
-                if (mid != 0 && mid != trans_id) {
-                    auto a_it = active_transactions.find(mid);
-                    if (a_it != active_transactions.end() && a_it->second.state == STATE_PENDING) {
-                        has_other = true;
-                        next_tid = mid;
-                        start_cache.RQ.entry[i].merged_trans_ids.erase(start_cache.RQ.entry[i].merged_trans_ids.begin() + m);
-                        break;
-                    }
-                }
-            }
-            if (has_other) {
-                start_cache.RQ.entry[i].trans_id = next_tid;
-            } else {
-                start_cache.RQ.entry[i].canceled = 1;
-                start_cache.RQ.entry[i].is_losing_path = 1;
-            }
-            if (sub_type_to_cancel == TRANS_SUBTYPE_PTW) {
-                stats[cpu].itlb.rq_entries_released++;
-            }
-        } else {
-            for (auto r_it = start_cache.RQ.entry[i].merged_trans_ids.begin(); r_it != start_cache.RQ.entry[i].merged_trans_ids.end(); ) {
-                if (*r_it == trans_id) r_it = start_cache.RQ.entry[i].merged_trans_ids.erase(r_it);
-                else ++r_it;
-            }
-        }
-    }
     CACHE *caches[] = {&ooo_cpu[cpu].L1D, &ooo_cpu[cpu].L2C, &uncore.LLC};
     for (CACHE *c : caches) {
+        for (uint32_t i = 0; i < c->RQ.SIZE; i++) {
+            if (c->RQ.entry[i].trans_id == trans_id && c->RQ.entry[i].trans_sub_type == sub_type_to_cancel) {
+                bool has_other = false;
+                uint64_t next_tid = 0;
+                for (size_t m = 0; m < c->RQ.entry[i].merged_trans_ids.size(); ++m) {
+                    uint64_t mid = c->RQ.entry[i].merged_trans_ids[m];
+                    if (mid != 0 && mid != trans_id) {
+                        auto a_it = active_transactions.find(mid);
+                        if (a_it != active_transactions.end() && a_it->second.state == STATE_PENDING) {
+                            has_other = true;
+                            next_tid = mid;
+                            c->RQ.entry[i].merged_trans_ids.erase(c->RQ.entry[i].merged_trans_ids.begin() + m);
+                            break;
+                        }
+                    }
+                }
+                if (has_other) {
+                    c->RQ.entry[i].trans_id = next_tid;
+                } else {
+                    c->RQ.entry[i].canceled = 1;
+                    c->RQ.entry[i].is_losing_path = 1;
+                }
+                if (sub_type_to_cancel == TRANS_SUBTYPE_PTW) {
+                    stats[cpu].itlb.rq_entries_released++;
+                }
+            } else {
+                for (auto r_it = c->RQ.entry[i].merged_trans_ids.begin(); r_it != c->RQ.entry[i].merged_trans_ids.end(); ) {
+                    if (*r_it == trans_id) r_it = c->RQ.entry[i].merged_trans_ids.erase(r_it);
+                    else ++r_it;
+                }
+            }
+        }
         for (uint32_t i = 0; i < c->MSHR.SIZE; i++) {
             if (c->MSHR.entry[i].trans_id == trans_id && c->MSHR.entry[i].trans_sub_type == sub_type_to_cancel) {
                 bool has_other = false;
@@ -1085,17 +1104,25 @@ void LampSystem::cancel_path_requests(uint32_t cpu, uint64_t trans_id, uint8_t s
             }
         }
     }
+
+    auto tx_it = active_transactions.find(trans_id);
+    if (tx_it != active_transactions.end()) {
+        if (sub_type_to_cancel == TRANS_SUBTYPE_PTW) {
+            tx_it->second.ptw_pkt_inflight = false;
+            tx_it->second.ptw_needs_issue = false;
+        } else if (sub_type_to_cancel == TRANS_SUBTYPE_LAMP) {
+            tx_it->second.lamp_pkt_inflight = false;
+            tx_it->second.lamp_needs_issue = false;
+        }
+    }
 }
 
 uint32_t LampSystem::get_active_trans_count(uint32_t cpu) const
 {
-    uint32_t count = 0;
-    for (const auto &pair : active_transactions) {
-        if (pair.second.cpu == cpu && pair.second.state == STATE_PENDING) {
-            count++;
-        }
+    if (cpu < active_trans_count.size()) {
+        return active_trans_count[cpu];
     }
-    return count;
+    return 0;
 }
 
 // is_canceled_or_late_response: Inspects whether an arriving response corresponds to
@@ -1117,6 +1144,31 @@ bool LampSystem::is_canceled_or_late_response(PACKET *packet)
 // record_late_response_ignored: Accounting for canceled or late packets arriving at cache callbacks
 void LampSystem::record_late_response_ignored(uint32_t cpu, PACKET *packet)
 {
+    if (packet && packet->trans_id != 0) {
+        auto it = active_transactions.find(packet->trans_id);
+        if (it != active_transactions.end()) {
+            if (packet->trans_sub_type == TRANS_SUBTYPE_PTW) {
+                it->second.ptw_pkt_inflight = false;
+            } else if (packet->trans_sub_type == TRANS_SUBTYPE_LAMP) {
+                it->second.lamp_pkt_inflight = false;
+            }
+        }
+    }
+    if (packet) {
+        for (uint64_t mid : packet->merged_trans_ids) {
+            if (mid != 0) {
+                auto it = active_transactions.find(mid);
+                if (it != active_transactions.end()) {
+                    if (packet->trans_sub_type == TRANS_SUBTYPE_PTW) {
+                        it->second.ptw_pkt_inflight = false;
+                    } else if (packet->trans_sub_type == TRANS_SUBTYPE_LAMP) {
+                        it->second.lamp_pkt_inflight = false;
+                    }
+                }
+            }
+        }
+    }
+
     if (cpu < stats.size()) {
         bool is_itlb = (packet && packet->instruction);            // Determine whether packet belongs to ITLB or DTLB side
         LampSideStats &s = is_itlb ? stats[cpu].itlb : stats[cpu].dtlb; // Select corresponding side stats struct
@@ -1250,10 +1302,11 @@ void LampSystem::print_config(std::ostream &out) const
     out << "  LAMP Enabled:     " << (knob_lamp ? "YES (1)" : "NO (0)") << "\n"; // Print active knob_lamp state
     out << "  STLB Enabled:     " << (knob_stlb ? "YES (1)" : "NO (0)") << "\n"; // Print active knob_stlb state
     out << "  Realistic PTW:    " << (knob_realistic_ptw ? "YES (1 - Queue-based, MSHRs active)" : "NO (0 - Direct array lookup)") << "\n";
-    out << "  PTW Start Level:  " << (PTW_START_LEVEL == 1 ? "L1D Cache (1)" : "L2 Cache (2)") << "\n"; // Print active PTW_START_LEVEL
+    out << "  PTW Start Level:  " << (knob_ptw_start_level == 1 ? "L1D Cache (1)" : "L2 Cache (2)") << "\n"; // Print active knob_ptw_start_level
     if (knob_lamp) {
         // Print architectural parameters of the LAMP parallel leaf-PTE lookup engine
-        out << "  Lookup Levels:    " << (PTW_START_LEVEL == 1 ? "L1D Cache, L2 Cache, LLC Cache" : "L2 Cache, LLC Cache") << " (DRAM lookup: Prohibited)\n";
+        out << "  LAMP Start Level: " << (knob_ptw_start_level == 1 ? "L1D Cache (1)" : "L2 Cache (2)") << "\n";
+        out << "  Lookup Levels:    " << (knob_ptw_start_level == 1 ? "L1D Cache, L2 Cache, LLC Cache" : "L2 Cache, LLC Cache") << " (DRAM lookup: Prohibited)\n";
         out << "  PTE Group Size:   8 PTEs / 64-byte line (4 KiB pages, 8-byte PTEs)\n";
         out << "  Tag Matching:     (ASID, PTE_GROUP) with PTE_OFFSET = VPN & 7\n";
         out << "  Trigger Point:    " << (knob_stlb ? "STLB miss (races with PTW)" : "L1 ITLB/DTLB miss (races with PTW)") << "\n";
@@ -1339,7 +1392,8 @@ void LampSystem::print_csv_stats(std::ostream &csv, uint32_t cpu) const
     write_scalar(core_prefix + "lamp_enabled", (uint32_t)knob_lamp);           // 1 = LAMP ON, 0 = LAMP OFF
     write_scalar(core_prefix + "stlb_enabled", (uint32_t)knob_stlb);           // 1 = STLB ON, 0 = STLB OFF
     write_scalar(core_prefix + "realistic_ptw", (uint32_t)knob_realistic_ptw); // 1 = Realistic PTW, 0 = Lookup PTW
-    write_scalar(core_prefix + "ptw_start_level", (uint32_t)PTW_START_LEVEL);  // 1 = L1D, 2 = L2C
+    write_scalar(core_prefix + "ptw_start_level", (uint32_t)knob_ptw_start_level);  // 1 = L1D, 2 = L2C
+    write_scalar(core_prefix + "lamp_start_level", (uint32_t)knob_ptw_start_level); // 1 = L1D, 2 = L2C (matches ptw_start_level)
 
     // Lambda to emit essential per-side (ITLB / DTLB) metrics
     auto write_side_csv = [&](const std::string &side, bool is_itlb, const LampSideStats &s) {

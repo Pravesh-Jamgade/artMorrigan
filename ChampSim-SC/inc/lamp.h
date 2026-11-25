@@ -21,6 +21,8 @@ extern uint8_t knob_lamp;
 extern uint8_t knob_stlb;
 // knob_realistic_ptw: 1 = realistic queue-based PTW mode; 0 = direct lookup PTW mode
 extern uint8_t knob_realistic_ptw;
+// knob_ptw_start_level: 1 = L1D cache, 2 = L2C cache (start cache level for both PTW and LAMP)
+extern uint8_t knob_ptw_start_level;
 // knob_debug_ptw: 1 = print verbose packet-level tracing for realistic PTW & LAMP packets
 extern uint8_t knob_debug_ptw;
 extern uint8_t knob_debug_cache;
@@ -302,6 +304,7 @@ class LampSystem {
 public:
     uint64_t next_trans_id = 1; // Monotonically increasing translation transaction counter
     std::map<uint64_t, TranslationTransaction> active_transactions; // trans_id -> active transaction
+    std::vector<uint32_t> active_trans_count;                      // Per-core count of active pending transactions
     std::map<uint64_t, uint64_t> completed_trans_history;          // trans_id -> completion cycle
     std::vector<LampCoreStats> stats;                              // Per-CPU core statistics array
     std::map<uint64_t, uint64_t> load_miss_start_cycle;            // instr_id -> cycle when load translation miss began
