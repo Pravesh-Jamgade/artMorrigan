@@ -29,14 +29,6 @@ inline uint32_t popcount64(uint64_t x) {
     return c;
 }
 
-// Formats a signed delta with an explicit '+' sign for positive numbers (e.g., "+1", "-8", "0").
-inline std::string format_signed_delta(int64_t d) {
-    std::ostringstream oss;
-    if (d > 0) oss << "+" << d;
-    else oss << d;
-    return oss.str();
-}
-
 // -----------------------------------------------------------------------------
 // ACTIVE-BIT COMPRESSION HELPER:
 // -----------------------------------------------------------------------------
@@ -366,6 +358,7 @@ ClauseVsTableMetrics PCVpnDeltaTracker::evaluate_learnability_and_clauses() cons
     double h1_weighted_sum = 0.0;
 
     std::unordered_map<int64_t, std::vector<uint64_t>> target_to_o1_state_codes;
+    // iterating over all (prev_delta1 -> next_delta) maps for this PC
     for (const auto &s_kv : order1_transitions) {
         int64_t prev_d1 = s_kv.first;
         const auto &next_map = s_kv.second;
@@ -576,12 +569,11 @@ void StlbMissStreamAnalyzer::record_stlb_miss(uint32_t cpu, uint64_t pc, uint64_
 void StlbMissStreamAnalyzer::print_report(std::ostream &out) const {
     // Generous vertical spacing (6 blank lines) above to clearly separate from rest of simulation output
     out << "\n\n\n\n\n\n";
-    out << "====================================================================================================\n";
-    out << "                     STLB MISS STREAM & PER-PC SIGNED VPN DELTA CHARACTERIZATION                    \n";
-    out << "====================================================================================================\n";
+    out << "STLB_MISS_STREAM_CSV_BEGIN\n";
 
     for (uint32_t cpu = 0; cpu < cores.size(); ++cpu) {
         const CoreMissStream &cm = cores[cpu];
+        const std::string p = "Core_" + std::to_string(cpu) + "_stlb_";
 
         // Sort PCs in descending order of total STLB misses
         std::vector<const PCVpnDeltaTracker*> sorted_pcs;
@@ -625,8 +617,8 @@ void StlbMissStreamAnalyzer::print_report(std::ostream &out) const {
             if (i < 4)  g_top4  += cnt;
             if (i < 8)  g_top8  += cnt;
             if (i < 16) g_top16 += cnt;
-            double p = (cm.total_global_deltas > 0) ? (static_cast<double>(cnt) / cm.total_global_deltas) : 0.0;
-            if (p > 0.0) global_entropy -= p * std::log2(p);
+            double p_prob = (cm.total_global_deltas > 0) ? (static_cast<double>(cnt) / cm.total_global_deltas) : 0.0;
+            if (p_prob > 0.0) global_entropy -= p_prob * std::log2(p_prob);
         }
 
         // Compute aggregate PC-conditioned metrics across all PCs:
@@ -711,82 +703,122 @@ void StlbMissStreamAnalyzer::print_report(std::ostream &out) const {
         double pc_neg_pct  = (total_pc_deltas > 0) ? (100.0 * total_pc_neg / total_pc_deltas) : 0.0;
         double pc_zero_pct = (total_pc_deltas > 0) ? (100.0 * total_pc_zero / total_pc_deltas) : 0.0;
 
-        // ---------------------------------------------------------------------
-        // SECTION 1: Core Overview & Global vs. Per-PC Localization Summary
-        // ---------------------------------------------------------------------
-        out << "\n[CORE " << cpu << " — SECTION 1: STLB MISS STREAM & VPN DELTA CHARACTERIZATION OVERVIEW]\n";
-        out << "  Total STLB Misses:                        " << cm.total_stlb_misses << "\n";
-        out << "  Unique Miss-Generating PCs:               " << sorted_pcs.size()
-            << " (PCs with >=2 misses: " << active_pcs_with_deltas << ")\n";
-        out << "  Total Global Consecutive VPN Deltas:      " << cm.total_global_deltas << "\n";
-        out << "  Total Per-PC Consecutive VPN Deltas:      " << total_pc_deltas << "\n";
-        out << std::fixed << std::setprecision(2);
-        out << "  1. Unique Signed VPN Deltas:              Global=" << cm.global_delta_freq.size()
-            << " | Per-PC Sum=" << sum_pc_unique_deltas
-            << " (Avg/PC=" << avg_unique_deltas_per_pc << ", Max/PC=" << max_pc_unique_deltas << ")\n";
-        out << "  2. Most Frequent Delta & Frequency:       Global=" << format_signed_delta(g_most_freq_d)
-            << " (" << g_most_freq_c << " / " << g_most_pct << "%)"
-            << " | Per-PC Dominant=" << format_signed_delta(pc_most_freq_d)
-            << " (" << pc_most_freq_c << " / " << pc_most_freq_pct << "%, Per-PC Top-1 Cov=" << pc_top1_cov_pct << "%)\n";
-        out << "  3. Global Top-4 / Top-8 / Top-16 Cov:     " << g_t4_pct << "% / " << g_t8_pct << "% / " << g_t16_pct << "%\n";
-        out << "     Per-PC Top-4 / Top-8 / Top-16 Cov:     " << pc_t4_pct << "% / " << pc_t8_pct << "% / " << pc_t16_pct << "%\n";
-        out << "  4. Global Pos / Neg / Zero Distribution:  "
-            << "Pos=" << cm.global_pos_deltas << " (" << g_pos_pct << "%), "
-            << "Neg=" << cm.global_neg_deltas << " (" << g_neg_pct << "%), "
-            << "Zero=" << cm.global_zero_deltas << " (" << g_zero_pct << "%)\n";
-        out << "     Per-PC Pos / Neg / Zero Distribution:  "
-            << "Pos=" << total_pc_pos << " (" << pc_pos_pct << "%), "
-            << "Neg=" << total_pc_neg << " (" << pc_neg_pct << "%), "
-            << "Zero=" << total_pc_zero << " (" << pc_zero_pct << "%)\n";
-        out << std::fixed << std::setprecision(3);
-        out << "  5. Global Unconditioned Entropy H(Delta): " << global_entropy << " bits\n";
-        out << "     Per-PC Order-0 Entropy H(Delta | PC):  " << weighted_h0 << " bits\n";
-        out << "     Per-PC Order-1 Entropy H(Delta|PC,d1): " << weighted_h1 << " bits\n";
-        out << "     Per-PC Order-2 Entropy H(Delta|PC,d2,d1): " << weighted_h2 << " bits\n";
-
-        // ---------------------------------------------------------------------
-        // SECTION 2: Coarse Signed VPN Delta Bucket Distribution
-        // ---------------------------------------------------------------------
-        out << "\n[CORE " << cpu << " — SECTION 2: SIGNED VPN DELTA BUCKET DISTRIBUTION (GLOBAL vs. PER-PC)]\n";
-        out << "  Bucket_Range      Global_Count   Global_Pct     PerPC_Count    PerPC_Pct\n";
-        out << "  ------------------------------------------------------------------------\n";
-        for (int b = 0; b < NUM_VPN_DELTA_BUCKETS; ++b) {
-            VpnDeltaBucket vb = static_cast<VpnDeltaBucket>(b);
-            double g_pct = (cm.total_global_deltas > 0) ? (100.0 * cm.global_bucket_counts[b] / cm.total_global_deltas) : 0.0;
-            double p_pct = (total_pc_deltas > 0) ? (100.0 * pc_bucket_totals[b] / total_pc_deltas) : 0.0;
-            out << "  " << std::left << std::setw(16) << get_bucket_name(vb)
-                << std::right << std::setw(12) << cm.global_bucket_counts[b]
-                << std::setw(12) << std::fixed << std::setprecision(2) << g_pct << "%"
-                << std::setw(15) << pc_bucket_totals[b]
-                << std::setw(12) << std::fixed << std::setprecision(2) << p_pct << "%\n";
-        }
-
-        // ---------------------------------------------------------------------
-        // SECTION 3: Pattern Learnability — Boolean Clauses vs. Correlation Tables
-        // ---------------------------------------------------------------------
         double state_to_clause_ratio_o1 = (agg_o1_clauses > 0) ? (static_cast<double>(agg_o1_states) / agg_o1_clauses) : 1.0;
         double state_to_clause_ratio_o2 = (agg_o2_clauses > 0) ? (static_cast<double>(agg_o2_states) / agg_o2_clauses) : 1.0;
         double bit_compression_o1 = (agg_clause_bits_o1 > 0) ? (static_cast<double>(agg_conv_bits_o1) / agg_clause_bits_o1) : 1.0;
         double bit_compression_o2 = (agg_clause_bits_o2 > 0) ? (static_cast<double>(agg_conv_bits_o2) / agg_clause_bits_o2) : 1.0;
 
-        out << "\n[CORE " << cpu << " — SECTION 3: LEARNABILITY & BOOLEAN CLAUSE vs. CORRELATION TABLE EFFICIENCY]\n";
-        out << "  Order-0 Predictability (PC Most-Frequent Delta):          " << std::setprecision(2) << weighted_acc0 << "%\n";
-        out << "  Order-1 Predictability (PC + Prev_Delta_1):               " << std::setprecision(2) << weighted_acc1 << "%\n";
-        out << "  Order-2 Predictability (PC + Prev_Delta_2, Prev_Delta_1): " << std::setprecision(2) << weighted_acc2 << "%\n";
-        out << "  --------------------------------------------------------------------------------------------\n";
-        out << "  Order-1 Correlation Table Entries vs. Boolean Clauses:    " << agg_o1_states << " states -> "
-            << agg_o1_clauses << " clauses (" << std::setprecision(2) << state_to_clause_ratio_o1 << "x rule compression)\n";
-        out << "  Order-1 Storage Footprint (Conv Table vs. Boolean Clauses): " << agg_conv_bits_o1 << " bits vs. "
-            << agg_clause_bits_o1 << " bits (" << std::setprecision(2) << bit_compression_o1 << "x bit savings)\n";
-        out << "  Order-2 Correlation Table Entries vs. Boolean Clauses:    " << agg_o2_states << " states -> "
-            << agg_o2_clauses << " clauses (" << std::setprecision(2) << state_to_clause_ratio_o2 << "x rule compression)\n";
-        out << "  Order-2 Storage Footprint (Conv Table vs. Boolean Clauses): " << agg_conv_bits_o2 << " bits vs. "
-            << agg_clause_bits_o2 << " bits (" << std::setprecision(2) << bit_compression_o2 << "x bit savings)\n";
+        // ---------------------------------------------------------------------
+        // SECTION 1 (CSV): STLB Miss Stream & VPN Delta Characterization Overview
+        // ---------------------------------------------------------------------
+        out << p << "total_misses," << cm.total_stlb_misses << "\n";
+        out << p << "unique_pcs," << sorted_pcs.size() << "\n";
+        out << p << "active_pcs_ge2_misses," << active_pcs_with_deltas << "\n";
+        out << p << "global_total_deltas," << cm.total_global_deltas << "\n";
+        out << p << "per_pc_total_deltas," << total_pc_deltas << "\n";
+
+        out << p << "global_unique_deltas," << cm.global_delta_freq.size() << "\n";
+        out << p << "per_pc_unique_deltas_sum," << sum_pc_unique_deltas << "\n";
+        out << std::fixed << std::setprecision(2);
+        out << p << "per_pc_unique_deltas_avg," << avg_unique_deltas_per_pc << "\n";
+        out << p << "per_pc_unique_deltas_max," << max_pc_unique_deltas << "\n";
+
+        out << p << "global_most_freq_delta," << g_most_freq_d << "\n";
+        out << p << "global_most_freq_count," << g_most_freq_c << "\n";
+        out << p << "global_most_freq_pct," << g_most_pct << "\n";
+        out << p << "per_pc_dominant_delta," << pc_most_freq_d << "\n";
+        out << p << "per_pc_dominant_count," << pc_most_freq_c << "\n";
+        out << p << "per_pc_dominant_pct," << pc_most_freq_pct << "\n";
+        out << p << "per_pc_top1_cov_pct," << pc_top1_cov_pct << "\n";
+
+        out << p << "global_top4_cov_pct," << g_t4_pct << "\n";
+        out << p << "global_top8_cov_pct," << g_t8_pct << "\n";
+        out << p << "global_top16_cov_pct," << g_t16_pct << "\n";
+        out << p << "per_pc_top4_cov_pct," << pc_t4_pct << "\n";
+        out << p << "per_pc_top8_cov_pct," << pc_t8_pct << "\n";
+        out << p << "per_pc_top16_cov_pct," << pc_t16_pct << "\n";
+
+        out << p << "global_pos_count," << cm.global_pos_deltas << "\n";
+        out << p << "global_pos_pct," << g_pos_pct << "\n";
+        out << p << "global_neg_count," << cm.global_neg_deltas << "\n";
+        out << p << "global_neg_pct," << g_neg_pct << "\n";
+        out << p << "global_zero_count," << cm.global_zero_deltas << "\n";
+        out << p << "global_zero_pct," << g_zero_pct << "\n";
+        out << p << "per_pc_pos_count," << total_pc_pos << "\n";
+        out << p << "per_pc_pos_pct," << pc_pos_pct << "\n";
+        out << p << "per_pc_neg_count," << total_pc_neg << "\n";
+        out << p << "per_pc_neg_pct," << pc_neg_pct << "\n";
+        out << p << "per_pc_zero_count," << total_pc_zero << "\n";
+        out << p << "per_pc_zero_pct," << pc_zero_pct << "\n";
+
+        out << std::fixed << std::setprecision(3);
+        out << p << "global_entropy_bits," << global_entropy << "\n";
+        out << p << "per_pc_entropy_o0_bits," << weighted_h0 << "\n";
+        out << p << "per_pc_entropy_o1_bits," << weighted_h1 << "\n";
+        out << p << "per_pc_entropy_o2_bits," << weighted_h2 << "\n";
+
+        // ---------------------------------------------------------------------
+        // SECTION 2 (CSV): Signed VPN Delta Bucket Distribution (2-row vectors)
+        // ---------------------------------------------------------------------
+        auto write_bucket_header = [&](const std::string &key) {
+            out << key;
+            for (int b = 0; b < NUM_VPN_DELTA_BUCKETS; ++b) {
+                out << "," << get_bucket_name(static_cast<VpnDeltaBucket>(b));
+            }
+            out << "\n";
+        };
+
+        write_bucket_header(p + "delta_bucket_global_count");
+        out << p << "delta_bucket_global_count";
+        for (int b = 0; b < NUM_VPN_DELTA_BUCKETS; ++b) out << "," << cm.global_bucket_counts[b];
+        out << "\n";
+
+        out << std::fixed << std::setprecision(2);
+        write_bucket_header(p + "delta_bucket_global_pct");
+        out << p << "delta_bucket_global_pct";
+        for (int b = 0; b < NUM_VPN_DELTA_BUCKETS; ++b) {
+            double g_pct = (cm.total_global_deltas > 0) ? (100.0 * cm.global_bucket_counts[b] / cm.total_global_deltas) : 0.0;
+            out << "," << g_pct;
+        }
+        out << "\n";
+
+        write_bucket_header(p + "delta_bucket_per_pc_count");
+        out << p << "delta_bucket_per_pc_count";
+        for (int b = 0; b < NUM_VPN_DELTA_BUCKETS; ++b) out << "," << pc_bucket_totals[b];
+        out << "\n";
+
+        write_bucket_header(p + "delta_bucket_per_pc_pct");
+        out << p << "delta_bucket_per_pc_pct";
+        for (int b = 0; b < NUM_VPN_DELTA_BUCKETS; ++b) {
+            double p_pct = (total_pc_deltas > 0) ? (100.0 * pc_bucket_totals[b] / total_pc_deltas) : 0.0;
+            out << "," << p_pct;
+        }
+        out << "\n";
+
+        // ---------------------------------------------------------------------
+        // SECTION 3 (CSV): Learnability & Boolean Clause vs. Correlation Table
+        // ---------------------------------------------------------------------
+        out << std::fixed << std::setprecision(2);
+        out << p << "predictability_o0_pct," << weighted_acc0 << "\n";
+        out << p << "predictability_o1_pct," << weighted_acc1 << "\n";
+        out << p << "predictability_o2_pct," << weighted_acc2 << "\n";
+
+        out << p << "o1_states," << agg_o1_states << "\n";
+        out << p << "o1_clauses," << agg_o1_clauses << "\n";
+        out << p << "o1_rule_compression," << state_to_clause_ratio_o1 << "\n";
+        out << p << "o1_conv_table_bits," << agg_conv_bits_o1 << "\n";
+        out << p << "o1_boolean_clause_bits," << agg_clause_bits_o1 << "\n";
+        out << p << "o1_bit_savings," << bit_compression_o1 << "\n";
+
+        out << p << "o2_states," << agg_o2_states << "\n";
+        out << p << "o2_clauses," << agg_o2_clauses << "\n";
+        out << p << "o2_rule_compression," << state_to_clause_ratio_o2 << "\n";
+        out << p << "o2_conv_table_bits," << agg_conv_bits_o2 << "\n";
+        out << p << "o2_boolean_clause_bits," << agg_clause_bits_o2 << "\n";
+        out << p << "o2_bit_savings," << bit_compression_o2 << "\n";
     }
 
-    out << "====================================================================================================\n";
-    out << "                   END OF STLB MISS STREAM & PER-PC SIGNED VPN DELTA CHARACTERIZATION               \n";
-    out << "====================================================================================================\n";
+    out << "STLB_MISS_STREAM_CSV_END\n";
     // Generous vertical spacing (6 blank lines) below as requested
     out << "\n\n\n\n\n\n";
 }
