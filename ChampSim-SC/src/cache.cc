@@ -1738,7 +1738,7 @@ void CACHE::handle_fill()
 		return false;
 	}
 
-	void CACHE::stlb_block_fill(uint32_t owner_cpu, uint64_t vpn, uint64_t full_addr, uint8_t hit_where, uint8_t is_non_compulsory)
+	void CACHE::stlb_block_fill(uint32_t owner_cpu, uint64_t vpn, uint64_t full_addr, uint8_t hit_where, uint8_t is_non_compulsory, uint64_t ip)
 	{
 		if (stlb_block_mode == STLB_BLOCK_SPARSITY) {
 			// stlb_sparsity fill:
@@ -1844,6 +1844,7 @@ void CACHE::handle_fill()
 			entry.prefilled_mask = 0;
 			entry.rereference_count = 0;
 			entry.non_compulsory_hit_where = (is_non_compulsory && hit_where >= 2 && hit_where <= 4) ? hit_where : 0;
+			entry.ip = ip;
 
 			// SAFAR Cost Predictor: query prediction at sector installation
 			bool pred = sector_tracker.cost_predictor.predict(block_vpn);
@@ -2051,6 +2052,7 @@ void CACHE::handle_fill()
 			evict_stlb_block(entry);
 		if (existing_way == -1) {
 			entry.non_compulsory_hit_where = (is_non_compulsory && hit_where >= 2 && hit_where <= 4) ? hit_where : 0;
+			entry.ip = ip;
 			// SAFAR Cost Predictor: query prediction at sector installation
 			bool pred = sector_tracker.cost_predictor.predict(block_vpn);
 			entry.predicted_costly = pred;
@@ -2158,6 +2160,8 @@ void CACHE::handle_fill()
 		}
 
 		// SAFAR Cost Predictor: evaluate and train predictor on sector eviction
+		uint8_t evict_leaf_source = entry.leaf_source;
+		uint64_t evict_ip = entry.ip;
 		if (!in_flush_on_end && entry.prediction_valid) {
 			if (!entry.accessed_mask) {
 				sector_tracker.cost_predictor.record_skipped_empty();
@@ -2174,6 +2178,7 @@ void CACHE::handle_fill()
 		entry.prediction_valid = false;
 		entry.predicted_costly = 0;
 		entry.leaf_source = 0;
+		entry.ip = 0;
 
 		uint8_t mask = entry.accessed_mask;
 		if (!mask) {
@@ -2185,6 +2190,9 @@ void CACHE::handle_fill()
 			footprint += mask & 1;
 		stlb_block_footprint[footprint - 1]++;
 		stlb_block_evictions++;
+
+		// Record eviction footprint categorized by fill source, repeat counts, and PC
+		sector_tracker.record_eviction_footprint(entry.tag, evict_leaf_source, footprint, evict_ip);
 		
 		uint32_t valid_stlb_count = 0;
 		for (uint32_t vmask = entry.valid_mask; vmask; vmask >>= 1)
@@ -2196,7 +2204,6 @@ void CACHE::handle_fill()
 			const uint32_t bound_idx = entry.non_compulsory_hit_where - 2; // 0: L2, 1: LLC, 2: DRAM
 			const uint32_t rrc_idx = entry.rereference_count ? (1 + rrc_bucket(entry.rereference_count)) : 0;
 			stlb_non_compulsory_rrc_footprint[bound_idx][rrc_idx][footprint - 1]++;
-			sector_tracker.record_completed_residency(entry.tag, entry.rereference_count, footprint, entry.non_compulsory_hit_where);
 		}
 
 		entry.accessed_mask = 0;
@@ -2250,7 +2257,7 @@ void CACHE::handle_fill()
 	{
 		record_footprint_on_eviction(set, way);
 		if (cache_type == IS_STLB) {
-			stlb_block_fill(packet->cpu, packet->address, packet->full_addr, packet->hit_where, packet->is_non_compulsory);
+			stlb_block_fill(packet->cpu, packet->address, packet->full_addr, packet->hit_where, packet->is_non_compulsory, packet->ip);
 			
 			// If we are not in analysis mode, the stlb_block handles everything.
 			if (stlb_block_mode != STLB_BLOCK_ANALYSIS)
