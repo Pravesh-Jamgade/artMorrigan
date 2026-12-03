@@ -5,6 +5,7 @@
 #include "uncore.h"
 #include "config_params.h"
 #include "lamp.h"
+#include "stlb_miss_analysis.h"
 #include <fstream>
 
 uint8_t warmup_complete[NUM_CPUS], 
@@ -844,6 +845,7 @@ void finish_warmup()
 	}
 	// LAMP: Reset all LAMP and baseline core translation statistics at the end of warmup
 	lamp_system.reset_stats();
+	stlb_miss_analyzer.reset_stats();
 	cout << endl;
 
 	// reset DRAM stats
@@ -2947,6 +2949,7 @@ int main(int argc, char** argv)
 	print_branch_stats();
 #endif
 	write_csv_stats();
+	stlb_miss_analyzer.print_report(cout);
 
 	return 0;
 }

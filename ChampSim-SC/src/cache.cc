@@ -4,6 +4,7 @@
 #include <algorithm>
 #include "ooo_cpu.h"
 #include "uncore.h"
+#include "stlb_miss_analysis.h"
 
 #define DEBUG_STLB 0
 #define DEBUG 0
@@ -3340,6 +3341,11 @@ void CACHE::handle_fill()
 
 		// Record start cycle of translation miss to measure load completion and instruction fetch latency
 		lamp_system.record_translation_miss_start(read_cpu, RQ.entry[index].instr_id, is_itlb, current_core_cycle[read_cpu]);
+
+		// Record STLB miss stream and per-PC signed VPN delta characterization
+		if (cache_type == IS_STLB || !knob_stlb) {
+			stlb_miss_analyzer.record_stlb_miss(read_cpu, RQ.entry[index].ip, current_vpn, is_itlb);
+		}
 
 		if (knob_realistic_ptw) {
 			if (cache_type == IS_STLB) {
