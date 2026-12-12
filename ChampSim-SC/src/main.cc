@@ -127,13 +127,14 @@ void write_csv_stats()
 				write_csv_vector(csv, key + "_footprint", cache_labels, level->footprint[type]);
 			}
 		const string stlb_key_prefix = (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "SHADOW_STLB" : "STLB");
-		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_SPARSITY ? "_sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "_detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "" : "_default")));
+		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "_decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "_sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "_detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "" : "_default"))));
 		write_csv_scalar(csv, prefix + stlb_key_prefix + "_hits" + stlb_suffix, ooo_cpu[cpu].STLB.stlb_block_hits);
 		write_csv_scalar(csv, prefix + stlb_key_prefix + "_misses" + stlb_suffix, ooo_cpu[cpu].STLB.stlb_block_misses);
 		string stlb_mode_prefix = "STLB";
 		if (stlb_block_mode == STLB_BLOCK_ANALYSIS) stlb_mode_prefix = "SHADOW_STLB";
 		else if (stlb_block_mode == STLB_BLOCK_SPARSITY) stlb_mode_prefix = "STLB_SPARSITY";
 		else if (stlb_block_mode == STLB_BLOCK_DETAIL) stlb_mode_prefix = "STLB_DETAIL";
+		else if (stlb_block_mode == STLB_BLOCK_DECOUPLED) stlb_mode_prefix = "STLB_DECOUPLED";
 		
 		write_csv_vector(csv, prefix + stlb_mode_prefix + "_rrc" + stlb_suffix, rrc_labels, ooo_cpu[cpu].STLB.shadow_stlb_rrc);
 		write_csv_scalar(csv, prefix + stlb_mode_prefix + "_block_footprint_evictions", ooo_cpu[cpu].STLB.stlb_block_evictions);
@@ -185,6 +186,9 @@ void write_csv_stats()
 			write_csv_scalar(csv, prefix + "STLB_detail_prefilled_ptes_hit", ooo_cpu[cpu].STLB.stlb_prefilled_ptes_hit);
 			double detail_prefilled_accuracy = (ooo_cpu[cpu].STLB.stlb_prefilled_ptes_total == 0) ? 0.0 : (100.0 * ooo_cpu[cpu].STLB.stlb_prefilled_ptes_hit / ooo_cpu[cpu].STLB.stlb_prefilled_ptes_total);
 			write_csv_scalar(csv, prefix + "STLB_detail_prefilled_accuracy_percent", detail_prefilled_accuracy);
+		}
+		if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+			ooo_cpu[cpu].STLB.decoupled_stlb.print_csv_stats(csv, cpu);
 		}
 		if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
 			write_csv_scalar(csv, prefix + "SHADOW_STLB_prefilled_ptes_total", ooo_cpu[cpu].STLB.shadow_stlb_prefilled_ptes_total);
@@ -496,7 +500,11 @@ void record_line_history(uint64_t pte_address, CollectStats &collect_stats)
 
 // PAGE TABLE
 uint32_t PAGE_TABLE_LATENCY = 0, SWAP_LATENCY = 0;
-STLB_BLOCK_MODE stlb_block_mode = DEFAULT_STLB_BLOCK_MODE;
+STLB_BLOCK_MODE stlb_block_mode = DEFAULT_DECOUPLED_STLB ? STLB_BLOCK_DECOUPLED : DEFAULT_STLB_BLOCK_MODE;
+// Runtime configuration for SAFAR Decoupled Variable-Width Sectored STLB
+// (initialized from compile-time defaults and overridable via CLI flags).
+static safar::DecoupledSTLBConfig g_decoupled_stlb_cfg;
+static bool g_decoupled_latency_override = false;
 PTW_BOUND_MODE ptw_bound_mode = DEFAULT_PTW_BOUND_MODE;
 PTW_LATENCY_MODE ptw_latency_mode = DEFAULT_PTW_LATENCY_MODE;
 queue <uint64_t > page_queue;
@@ -568,7 +576,7 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 	cout << cache->NAME;
 	cout << " AVERAGE MISS LATENCY: " << (1.0*(cache->total_miss_latency))/TOTAL_MISS << " cycles" << endl;
 	if (cache->NAME == "STLB") {
-		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : "default"));
+		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : "default")));
 		if (stlb_block_mode == STLB_BLOCK_ANALYSIS)
 			cout << "SHADOW STLB BLOCK HITS: " << cache->stlb_block_hits << " SHADOW STLB BLOCK MISSES: " << cache->stlb_block_misses << endl;
 		else
@@ -621,6 +629,9 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 			cout << "STLB DETAIL PREFILLED PTES HIT: " << cache->stlb_prefilled_ptes_hit << endl;
 			double detail_prefilled_acc = (cache->stlb_prefilled_ptes_total == 0) ? 0.0 : (100.0 * cache->stlb_prefilled_ptes_hit / cache->stlb_prefilled_ptes_total);
 			cout << "STLB DETAIL PREFILLED HIT ACCURACY: " << detail_prefilled_acc << "%" << endl;
+		}
+		if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+			cache->decoupled_stlb.print_stats(cout, cpu);
 		}
 		if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
 			cout << "SHADOW STLB PREFILLED PTES TOTAL: " << cache->shadow_stlb_prefilled_ptes_total << endl;
@@ -928,6 +939,9 @@ void reset_cache_stats(uint32_t cpu, CACHE *cache)
 			}
 		for (uint32_t k = 0; k < CACHE::NUM_SHADOW_STLB_CONFIGS; ++k) {
 			cache->shadow_stlb_multi[k].reset_stats();
+		}
+		if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+			cache->decoupled_stlb.reset_stats(current_core_cycle[cpu]);
 		}
 
 		cache->bpbp[0] = 0;
@@ -2317,6 +2331,39 @@ int main(int argc, char** argv)
 
 	uint32_t seed_number = 0;
 
+	// Populate Decoupled STLB configuration from compile-time defaults before CLI overrides.
+	g_decoupled_stlb_cfg.enabled                 = (stlb_block_mode == STLB_BLOCK_DECOUPLED);
+	g_decoupled_stlb_cfg.vpn_bits                = (48u > LOG2_PAGE_SIZE) ? (48u - LOG2_PAGE_SIZE) : 36u;
+	g_decoupled_stlb_cfg.num_sets                = DEFAULT_DECOUPLED_SETS;
+	g_decoupled_stlb_cfg.num_tag_ways            = DEFAULT_DECOUPLED_TAG_WAYS;
+	g_decoupled_stlb_cfg.num_data_ways           = DEFAULT_DECOUPLED_DATA_WAYS;
+	g_decoupled_stlb_cfg.sector_width            = DEFAULT_DECOUPLED_SECTOR_WIDTH;
+	g_decoupled_stlb_cfg.initial_insertion_width = DEFAULT_DECOUPLED_INIT_WIDTH;
+	g_decoupled_stlb_cfg.lookup_latency          = DEFAULT_DECOUPLED_STLB_LATENCY;
+	safar::parse_pte_replacement(DEFAULT_DECOUPLED_PTE_REPL, g_decoupled_stlb_cfg.pte_replacement);
+	safar::parse_sector_replacement(DEFAULT_DECOUPLED_SECTOR_REPL, g_decoupled_stlb_cfg.sector_replacement);
+	safar::parse_spec_insert_policy(DEFAULT_DECOUPLED_SPEC_RECENCY, g_decoupled_stlb_cfg.spec_insert_policy);
+	safar::parse_reverse_mapping(DEFAULT_DECOUPLED_REVERSE_MAP, g_decoupled_stlb_cfg.reverse_mapping);
+#ifdef SANITY_CHECK
+	g_decoupled_stlb_cfg.enable_debug_validation = true;
+#else
+	g_decoupled_stlb_cfg.enable_debug_validation = false;
+#endif
+
+	enum DecoupledOptCodes {
+		OPT_DECOUPLED_ENABLE = 1000,
+		OPT_DECOUPLED_SETS,
+		OPT_DECOUPLED_TAG_WAYS,
+		OPT_DECOUPLED_DATA_WAYS,
+		OPT_DECOUPLED_SECTOR_WIDTH,
+		OPT_DECOUPLED_INIT_WIDTH,
+		OPT_DECOUPLED_LATENCY,
+		OPT_DECOUPLED_PTE_REPL,
+		OPT_DECOUPLED_SECTOR_REPL,
+		OPT_DECOUPLED_SPEC_RECENCY,
+		OPT_DECOUPLED_REVERSE_MAP
+	};
+
 	// check to see if knobs changed using getopt_long()
 	int c;
 	while (1) {
@@ -2355,6 +2402,18 @@ int main(int argc, char** argv)
 			{"debug_ptw", optional_argument, 0, 'D'},
 			{"debug_packet", optional_argument, 0, 'D'},
 			{"debug_cache", optional_argument, 0, 'C'},
+			// SAFAR Decoupled Variable-Width Sectored STLB CLI options:
+			{"decoupled_stlb", optional_argument, 0, OPT_DECOUPLED_ENABLE},
+			{"decoupled_sets", required_argument, 0, OPT_DECOUPLED_SETS},
+			{"decoupled_tag_ways", required_argument, 0, OPT_DECOUPLED_TAG_WAYS},
+			{"decoupled_data_ways", required_argument, 0, OPT_DECOUPLED_DATA_WAYS},
+			{"decoupled_sector_width", required_argument, 0, OPT_DECOUPLED_SECTOR_WIDTH},
+			{"decoupled_init_width", required_argument, 0, OPT_DECOUPLED_INIT_WIDTH},
+			{"decoupled_stlb_latency", required_argument, 0, OPT_DECOUPLED_LATENCY},
+			{"decoupled_pte_repl", required_argument, 0, OPT_DECOUPLED_PTE_REPL},
+			{"decoupled_sector_repl", required_argument, 0, OPT_DECOUPLED_SECTOR_REPL},
+			{"decoupled_spec_recency", required_argument, 0, OPT_DECOUPLED_SPEC_RECENCY},
+			{"decoupled_reverse_map", required_argument, 0, OPT_DECOUPLED_REVERSE_MAP},
 			{0, 0, 0, 0}      
 		};
 
@@ -2395,8 +2454,11 @@ int main(int argc, char** argv)
 					stlb_block_mode = STLB_BLOCK_DETAIL;
 				else if (strcmp(optarg, "sparsity") == 0)
 					stlb_block_mode = STLB_BLOCK_SPARSITY;
-				else {
-					cerr << "Invalid --stlb_mode (expected analysis, detail, or sparsity): " << optarg << endl;
+				else if (strcmp(optarg, "decoupled") == 0) {
+					stlb_block_mode = STLB_BLOCK_DECOUPLED;
+					g_decoupled_stlb_cfg.enabled = true;
+				} else {
+					cerr << "Invalid --stlb_mode (expected analysis, detail, sparsity, or decoupled): " << optarg << endl;
 					return 1;
 				}
 				break;
@@ -2500,6 +2562,60 @@ int main(int argc, char** argv)
 				else knob_debug_cache = 1;
 				break;
 
+			case OPT_DECOUPLED_ENABLE: {
+				bool en = true;
+				if (optarg) en = (strcasecmp(optarg, "true") == 0 || strcasecmp(optarg, "on") == 0 || atoi(optarg) != 0);
+				else if (optind < argc && (strcmp(argv[optind], "0") == 0 || strcmp(argv[optind], "1") == 0))
+					en = (atoi(argv[optind++]) != 0);
+				g_decoupled_stlb_cfg.enabled = en;
+				if (en) stlb_block_mode = STLB_BLOCK_DECOUPLED;
+				else if (stlb_block_mode == STLB_BLOCK_DECOUPLED) stlb_block_mode = DEFAULT_STLB_BLOCK_MODE;
+				break;
+			}
+			case OPT_DECOUPLED_SETS:
+				g_decoupled_stlb_cfg.num_sets = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_DECOUPLED_TAG_WAYS:
+				g_decoupled_stlb_cfg.num_tag_ways = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_DECOUPLED_DATA_WAYS:
+				g_decoupled_stlb_cfg.num_data_ways = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_DECOUPLED_SECTOR_WIDTH:
+				g_decoupled_stlb_cfg.sector_width = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_DECOUPLED_INIT_WIDTH:
+				g_decoupled_stlb_cfg.initial_insertion_width = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_DECOUPLED_LATENCY:
+				g_decoupled_stlb_cfg.lookup_latency = static_cast<uint32_t>(atoi(optarg));
+				g_decoupled_latency_override = true;
+				break;
+			case OPT_DECOUPLED_PTE_REPL:
+				if (!safar::parse_pte_replacement(optarg, g_decoupled_stlb_cfg.pte_replacement)) {
+					cerr << "Invalid --decoupled_pte_repl (expected LRU): " << optarg << endl;
+					return 1;
+				}
+				break;
+			case OPT_DECOUPLED_SECTOR_REPL:
+				if (!safar::parse_sector_replacement(optarg, g_decoupled_stlb_cfg.sector_replacement)) {
+					cerr << "Invalid --decoupled_sector_repl: " << optarg << endl;
+					return 1;
+				}
+				break;
+			case OPT_DECOUPLED_SPEC_RECENCY:
+				if (!safar::parse_spec_insert_policy(optarg, g_decoupled_stlb_cfg.spec_insert_policy)) {
+					cerr << "Invalid --decoupled_spec_recency (expected DEMAND_MRU, BELOW_DEMAND, or LRU_PRIORITY): " << optarg << endl;
+					return 1;
+				}
+				break;
+			case OPT_DECOUPLED_REVERSE_MAP:
+				if (!safar::parse_reverse_mapping(optarg, g_decoupled_stlb_cfg.reverse_mapping)) {
+					cerr << "Invalid --decoupled_reverse_map (expected bitmap_scan): " << optarg << endl;
+					return 1;
+				}
+				break;
+
 			default:
 				abort();
 		}
@@ -2540,7 +2656,28 @@ int main(int argc, char** argv)
 	cout << "stlb_way: " << STLB_WAY << endl;
 	cout << "stlb_latency: " << STLB_LATENCY << endl;
 	cout << "stlb_ptes_per_block: " << STLB_PTES_PER_BLOCK << endl;
-	cout << "stlb_block_mode: " << (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "analysis" : "default"))) << endl;
+	cout << "stlb_block_mode: " << (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "analysis" : "default")))) << endl;
+	if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+		g_decoupled_stlb_cfg.enabled   = true;
+		g_decoupled_stlb_cfg.use_asid  = (knob_cloudsuite != 0);
+		g_decoupled_stlb_cfg.asid_bits = knob_cloudsuite ? 9u : 0u;
+		string cfg_err;
+		if (!g_decoupled_stlb_cfg.validate(&cfg_err)) {
+			cerr << "[ERROR] Invalid decoupled STLB config: " << cfg_err << endl;
+			return 1;
+		}
+		cout << "decoupled_stlb: 1"
+		     << " (sets=" << g_decoupled_stlb_cfg.num_sets
+		     << ", tag_ways=" << g_decoupled_stlb_cfg.num_tag_ways
+		     << ", data_ways=" << g_decoupled_stlb_cfg.num_data_ways
+		     << ", sector_width=" << g_decoupled_stlb_cfg.sector_width
+		     << ", init_width=" << g_decoupled_stlb_cfg.initial_insertion_width
+		     << ", lookup_latency=" << g_decoupled_stlb_cfg.lookup_latency
+		     << ", pte_repl=" << safar::to_string(g_decoupled_stlb_cfg.pte_replacement)
+		     << ", sector_repl=" << safar::to_string(g_decoupled_stlb_cfg.sector_replacement)
+		     << ", spec_recency=" << safar::to_string(g_decoupled_stlb_cfg.spec_insert_policy)
+		     << ", reverse_map=" << safar::to_string(g_decoupled_stlb_cfg.reverse_mapping) << ")" << endl;
+	}
 	string bound_str = "none";
 	if ((ptw_bound_mode & PTW_BOUND_DRAM) && (ptw_bound_mode & PTW_BOUND_LLC))
 		bound_str = "llc,dram";
@@ -2751,6 +2888,12 @@ int main(int argc, char** argv)
 		ooo_cpu[i].STLB.cache_type = IS_STLB;
 		ooo_cpu[i].STLB.MAX_READ = 1;
 		ooo_cpu[i].STLB.fill_level = FILL_L2;
+		if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+			ooo_cpu[i].STLB.decoupled_stlb.init(g_decoupled_stlb_cfg);
+			if (g_decoupled_latency_override || DEFAULT_DECOUPLED_STLB_LATENCY != STLB_LATENCY) {
+				ooo_cpu[i].STLB.LATENCY = g_decoupled_stlb_cfg.lookup_latency;
+			}
+		}
 		ooo_cpu[i].STLB.stlb_prefetcher_initialize();
 
 		// PRIVATE CACHE

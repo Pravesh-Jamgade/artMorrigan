@@ -3,6 +3,7 @@
 
 #include "memory_class.h"
 #include "lamp.h"
+#include "decoupled_stlb.h"
 #include <map>
 #include <unordered_set>
 #include <iterator>
@@ -13,8 +14,21 @@ extern UNCORE uncore;
 // PAGE
 extern uint32_t PAGE_TABLE_LATENCY, SWAP_LATENCY;
 
-enum STLB_BLOCK_MODE { STLB_BLOCK_ANALYSIS, STLB_BLOCK_DETAIL, STLB_BLOCK_SPARSITY };
+enum STLB_BLOCK_MODE { STLB_BLOCK_ANALYSIS, STLB_BLOCK_DETAIL, STLB_BLOCK_SPARSITY, STLB_BLOCK_DECOUPLED };
 #define DEFAULT_STLB_BLOCK_MODE STLB_BLOCK_ANALYSIS
+// Compile-time defaults for SAFAR Decoupled Variable-Width Sectored STLB
+// (patched by configure_binary.py and overridable at runtime via CLI flags).
+#define DEFAULT_DECOUPLED_STLB 0
+#define DEFAULT_DECOUPLED_SETS 128
+#define DEFAULT_DECOUPLED_TAG_WAYS 6
+#define DEFAULT_DECOUPLED_DATA_WAYS 12
+#define DEFAULT_DECOUPLED_SECTOR_WIDTH 4
+#define DEFAULT_DECOUPLED_INIT_WIDTH 2
+#define DEFAULT_DECOUPLED_STLB_LATENCY STLB_LATENCY
+#define DEFAULT_DECOUPLED_PTE_REPL "LRU"
+#define DEFAULT_DECOUPLED_SECTOR_REPL "SECTOR_LRU"
+#define DEFAULT_DECOUPLED_SPEC_RECENCY "BELOW_DEMAND"
+#define DEFAULT_DECOUPLED_REVERSE_MAP "bitmap_scan"
 enum PTW_BOUND_MODE { PTW_BOUND_NONE = 0, PTW_BOUND_DRAM = 1, PTW_BOUND_LLC = 2, PTW_BOUND_ALL = 3 };
 enum PTW_LATENCY_MODE { PTW_LATENCY_NONE, PTW_LATENCY_STLB, PTW_LATENCY_L2, PTW_LATENCY_L2_LLC };
 #define DEFAULT_PTW_BOUND_MODE PTW_BOUND_NONE
@@ -283,6 +297,10 @@ class CACHE : public MEMORY {
 		static constexpr uint32_t NUM_SHADOW_STLB_CONFIGS = 3;
 		static constexpr uint32_t SHADOW_STLB_PTE_SIZES[3] = {2, 4, 8};
 		ShadowStlbBlock shadow_stlb_multi[NUM_SHADOW_STLB_CONFIGS];
+
+		// SAFAR Decoupled Variable-Width Sectored STLB (active when stlb_block_mode == STLB_BLOCK_DECOUPLED).
+		safar::DecoupledSTLB decoupled_stlb;
+		void extract_stlb_vpn_and_asid(const PACKET *packet, uint64_t &vpn, uint16_t &asid) const;
 		uint32_t cpu;
 		const string NAME;
 		const uint32_t NUM_SET, NUM_WAY, NUM_LINE, WQ_SIZE, RQ_SIZE, PQ_SIZE, MSHR_SIZE;

@@ -264,10 +264,11 @@ def configure(c: configparser.ConfigParser, config_path: Path) -> list[str]:
         "analysis": "STLB_BLOCK_ANALYSIS",
         "detail": "STLB_BLOCK_DETAIL",
         "sparsity": "STLB_BLOCK_SPARSITY",
+        "decoupled": "STLB_BLOCK_DECOUPLED",
     }
     stlb_mode = get("simulator", "stlb_mode").lower()
     if stlb_mode not in stlb_modes:
-        raise ValueError("simulator.stlb_mode must be analysis, detail, or sparsity")
+        raise ValueError("simulator.stlb_mode must be analysis, detail, sparsity, or decoupled")
     replace_define("inc/cache.h", "DEFAULT_STLB_BLOCK_MODE", stlb_modes[stlb_mode])
 
     stlb_ptes = get("simulator", "stlb_ptes_per_block")
@@ -332,6 +333,22 @@ def configure(c: configparser.ConfigParser, config_path: Path) -> list[str]:
         else:
             raise ValueError("simulator.realistic_ptw must be 0 or 1")
     replace_define("inc/cache.h", "DEFAULT_REALISTIC_PTW", realistic_ptw_val)
+
+    # SAFAR Decoupled Variable-Width Sectored STLB compile-time defaults
+    if c.has_section("decoupled_stlb"):
+        dec_en_raw = get("decoupled_stlb", "enabled").lower()
+        dec_en = "1" if (dec_en_raw in {"1", "true", "yes", "on"} or stlb_mode == "decoupled") else "0"
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_STLB", dec_en)
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SETS", get("decoupled_stlb", "sets"))
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_TAG_WAYS", get("decoupled_stlb", "tag_ways"))
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_DATA_WAYS", get("decoupled_stlb", "data_ways"))
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SECTOR_WIDTH", get("decoupled_stlb", "sector_width"))
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_INIT_WIDTH", get("decoupled_stlb", "initial_insertion_width"))
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_STLB_LATENCY", get("decoupled_stlb", "lookup_latency"))
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_PTE_REPL", f'"{get("decoupled_stlb", "pte_replacement")}"')
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SECTOR_REPL", f'"{get("decoupled_stlb", "sector_replacement")}"')
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SPEC_RECENCY", f'"{get("decoupled_stlb", "speculative_recency")}"')
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_REVERSE_MAP", f'"{get("decoupled_stlb", "reverse_mapping")}"')
 
     cache_macros = {
         "STLB_SET": "stlb_sets", "STLB_WAY": "stlb_assoc", "STLB_LATENCY": "stlb_latency",

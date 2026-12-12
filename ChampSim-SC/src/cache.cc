@@ -951,10 +951,21 @@ void CACHE::handle_fill()
 								}
 							}
 						}
-						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && !knob_stlb_oracle)
+						if (stlb_block_mode == STLB_BLOCK_DECOUPLED && !knob_stlb_oracle) {
+							// Commit demand PTE hit in the decoupled STLB (updates PTE & Sector LRU
+							// and demand lookup counters exactly once per committed STLB hit).
+							uint64_t hit_vpn = 0;
+							uint16_t hit_asid = 0;
+							extract_stlb_vpn_and_asid(&RQ.entry[index], hit_vpn, hit_asid);
+							const safar::LookupResponse resp = decoupled_stlb.lookup(hit_vpn, hit_asid, current_core_cycle[read_cpu]);
+							assert(resp.result == safar::LookupResult::PTE_HIT);
+							stlb_block_hits++;
+							RQ.entry[index].data = resp.ppn;
+						}
+						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && stlb_block_mode != STLB_BLOCK_DECOUPLED && !knob_stlb_oracle)
 							RQ.entry[index].data = block[set][way].data;
 
-						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && !knob_stlb_oracle && current_core_cycle[read_cpu] < block[set][way].stalls)
+						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && stlb_block_mode != STLB_BLOCK_DECOUPLED && !knob_stlb_oracle && current_core_cycle[read_cpu] < block[set][way].stalls)
 							add_stall_prefetch(block[set][way].stalls-current_core_cycle[read_cpu], read_cpu);
 					}
 					else if (cache_type == IS_L1I) {
@@ -1279,6 +1290,16 @@ void CACHE::handle_fill()
 						uint32_t s_type_miss = stat_type(RQ.entry[index]);
 						MISS[s_type_miss]++;
 						ACCESS[s_type_miss]++;
+						if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_DECOUPLED && !knob_stlb_oracle) {
+							// Commit demand STLB miss (distinguishes SECTOR_HIT_PTE_MISS vs SECTOR_MISS)
+							// once the request is accepted by an MSHR (never double-counted on MSHR stalls).
+							uint64_t miss_vpn = 0;
+							uint16_t miss_asid = 0;
+							extract_stlb_vpn_and_asid(&RQ.entry[index], miss_vpn, miss_asid);
+							const safar::LookupResponse resp = decoupled_stlb.lookup(miss_vpn, miss_asid, current_core_cycle[read_cpu]);
+							assert(resp.result != safar::LookupResult::PTE_HIT);
+							stlb_block_misses++;
+						}
 
 						// remove this entry from RQ
 						RQ.remove_queue(&RQ.entry[index]);
@@ -1660,6 +1681,9 @@ void CACHE::handle_fill()
 			for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
 				shadow_stlb_multi[k].flush_all();
 			}
+		}
+		if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+			decoupled_stlb.flush_all(current_core_cycle[cpu]);
 		}
 	}
 
@@ -2561,6 +2585,25 @@ void CACHE::handle_fill()
 				for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
 					shadow_stlb_multi[k].fill_if_missing(packet->cpu, packet->address, packet->hit_where, packet->is_non_compulsory);
 				}
+			} else if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+				// SAFAR Decoupled Variable-Width Sectored STLB fill path:
+				//   - Rechecks concurrent fills atomically inside decoupled_stlb.fill().
+				//   - Queries ChampSim's page table via lookup_allocated_pte() for neighboring
+				//     offsets so neighboring PPNs are NEVER fabricated from virtual adjacency.
+				uint64_t vpn = 0;
+				uint16_t asid = 0;
+				extract_stlb_vpn_and_asid(packet, vpn, asid);
+				const uint32_t fill_cpu = packet->cpu;
+				const bool is_instr = (packet->instruction != 0);
+				const safar::RefillSource src = safar::refill_source_from_hit_where(static_cast<uint8_t>(packet->hit_where));
+				safar::NeighborLookupFn neighbor_cb = [fill_cpu, asid, is_instr](uint64_t neighbor_vpn, uint64_t *out_ppn) -> bool {
+					const uint64_t pt_key = (knob_cloudsuite && !is_instr)
+					                            ? ((neighbor_vpn << 9) | (static_cast<uint64_t>(asid) & 0x1FFULL))
+					                            : neighbor_vpn;
+					return lookup_allocated_pte(fill_cpu, pt_key, out_ppn);
+				};
+				decoupled_stlb.fill(vpn, packet->data, asid, src, current_core_cycle[fill_cpu], neighbor_cb, 0);
+				return;
 			} else {
 				stlb_block_fill(packet->cpu, packet->address, packet->full_addr, packet->hit_where, packet->is_non_compulsory, packet->ip);
 				return;
@@ -2661,6 +2704,25 @@ void CACHE::handle_fill()
 
 
 
+	void CACHE::extract_stlb_vpn_and_asid(const PACKET *packet, uint64_t &vpn, uint16_t &asid) const
+	{
+		// Extract page-size-aware VPN (using configured LOG2_PAGE_SIZE) and ASID.
+		// In CloudSuite mode, data packets pack 9-bit ASID into the low bits of packet->address,
+		// so we always prefer full_addr >> LOG2_PAGE_SIZE when available.
+		if (knob_cloudsuite) {
+			if (packet->full_addr != 0)
+				vpn = packet->full_addr >> LOG2_PAGE_SIZE;
+			else if (!packet->instruction)
+				vpn = packet->address >> 9;
+			else
+				vpn = packet->address;
+			asid = packet->instruction ? packet->asid[0] : packet->asid[1];
+		} else {
+			vpn = (packet->full_addr != 0) ? (packet->full_addr >> LOG2_PAGE_SIZE) : packet->address;
+			asid = packet->asid[0];
+		}
+	}
+
 	int CACHE::check_hit(PACKET *packet)
 	{
 		if (cache_type == IS_STLB && knob_stlb_oracle) {
@@ -2671,6 +2733,20 @@ void CACHE::handle_fill()
 			stlb_block_hits++;
 			packet->data = ppn;
 			return 0;
+		}
+		if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+			// Side-effect-free probe during RQ check_hit(): demand stats and LRU updates
+			// are committed in handle_read() once the access is accepted (prevents double-
+			// counting if an STLB miss stalls on a full MSHR and retries next cycle).
+			uint64_t vpn = 0;
+			uint16_t asid = 0;
+			extract_stlb_vpn_and_asid(packet, vpn, asid);
+			const safar::LookupResponse resp = decoupled_stlb.probe_readonly(vpn, asid);
+			if (resp.result == safar::LookupResult::PTE_HIT) {
+				packet->data = resp.ppn;
+				return 0;
+			}
+			return -1;
 		}
 		if (cache_type == IS_STLB && (stlb_block_mode == STLB_BLOCK_DETAIL || stlb_block_mode == STLB_BLOCK_SPARSITY)) {
 			uint64_t ppn = 0;
@@ -2719,7 +2795,15 @@ void CACHE::handle_fill()
 	int CACHE::invalidate_entry(uint64_t inval_addr, uint64_t full_addr)
 	{
 		if (cache_type == IS_STLB) {
-			stlb_block_invalidate(inval_addr, full_addr);
+			if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+				const uint64_t inv_vpn = knob_cloudsuite
+				                             ? ((full_addr != 0) ? (full_addr >> LOG2_PAGE_SIZE) : (inval_addr >> 9))
+				                             : inval_addr;
+				const uint16_t inv_asid = knob_cloudsuite ? static_cast<uint16_t>(inval_addr & 0x1FFULL) : 0u;
+				decoupled_stlb.invalidate_vpn(inv_vpn, inv_asid, current_core_cycle[cpu]);
+			} else {
+				stlb_block_invalidate(inval_addr, full_addr);
+			}
 			if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
 				for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
 					shadow_stlb_multi[k].invalidate(inval_addr);
