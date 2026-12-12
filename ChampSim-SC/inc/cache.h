@@ -233,6 +233,56 @@ class CACHE : public MEMORY {
 				}
 			}
 		};
+
+		// Self-contained shadow STLB supporting runtime-configured 2, 4, or 8 PTEs/block
+		// Used in STLB_BLOCK_ANALYSIS mode to evaluate all three block sizes simultaneously
+		// at constant total PTE capacity (sets = NUM_SET / ptes_per_block, same NUM_WAY).
+		struct ShadowStlbEntry {
+			uint64_t tag;
+			uint64_t pte[8];
+			uint8_t  entry_offset_in_block[8];
+			uint32_t lru;
+			uint32_t rereference_count;
+			uint8_t  valid_mask;
+			uint8_t  accessed_mask;
+			uint8_t  prefilled_mask;
+			uint8_t  non_compulsory_hit_where;
+			ShadowStlbEntry() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), non_compulsory_hit_where(0) {
+				for (int i = 0; i < 8; ++i) {
+					pte[i] = 0;
+					entry_offset_in_block[i] = 0;
+				}
+			}
+		};
+
+		struct ShadowStlbBlock {
+			uint32_t ptes_per_block = 0;
+			uint32_t num_sets = 0;
+			uint32_t num_ways = 0;
+			std::vector<std::vector<ShadowStlbEntry>> sets;
+
+			uint64_t hits = 0;
+			uint64_t misses = 0;
+			uint64_t evictions = 0;
+			uint64_t footprint[8] = {0};
+			uint64_t valid_entries_on_eviction[9] = {0};
+			uint64_t valid_footprint_matrix[9][9] = {{0}};
+			uint64_t prefilled_ptes_total = 0;
+			uint64_t prefilled_ptes_hit = 0;
+			uint64_t rrc[6] = {0};
+			uint64_t non_compulsory_rrc_footprint[3][7][8] = {{{0}}};
+
+			void init(uint32_t base_sets, uint32_t ways, uint32_t ptes);
+			void reset_stats();
+			bool lookup(uint64_t vpn, bool update_lru = true);
+			void fill_if_missing(uint32_t owner_cpu, uint64_t vpn, uint8_t hit_where = 0, uint8_t is_non_compulsory = 0);
+			void invalidate(uint64_t vpn);
+			void evict(ShadowStlbEntry &entry);
+			void flush_all();
+		};
+		static constexpr uint32_t NUM_SHADOW_STLB_CONFIGS = 3;
+		static constexpr uint32_t SHADOW_STLB_PTE_SIZES[3] = {2, 4, 8};
+		ShadowStlbBlock shadow_stlb_multi[NUM_SHADOW_STLB_CONFIGS];
 		uint32_t cpu;
 		const string NAME;
 		const uint32_t NUM_SET, NUM_WAY, NUM_LINE, WQ_SIZE, RQ_SIZE, PQ_SIZE, MSHR_SIZE;
@@ -401,6 +451,13 @@ class CACHE : public MEMORY {
 				}
 
 				sector_tracker.init_sets(NUM_SET);
+
+				if (NAME == "STLB") {
+					const uint32_t pte_sizes[NUM_SHADOW_STLB_CONFIGS] = {2, 4, 8};
+					for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
+						shadow_stlb_multi[k].init(NUM_SET, NUM_WAY, pte_sizes[k]);
+					}
+				}
 
 				// fctb initialization loop
 				for (uint32_t j=0; j<FCTB_SIZE; j++) {

@@ -935,6 +935,22 @@ void CACHE::handle_fill()
 					}
 					else if (cache_type == IS_STLB){
 						vpn_history.insert(RQ.entry[index].address);
+						if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
+							uint64_t ignored_ppn;
+							uint64_t hit_vpn = RQ.entry[index].address;
+							uint64_t hit_full_addr = RQ.entry[index].full_addr ? RQ.entry[index].full_addr : hit_vpn;
+							if (stlb_block_lookup(hit_vpn, hit_full_addr, &ignored_ppn)) {
+								stlb_block_hits++;
+							} else {
+								stlb_block_misses++;
+								stlb_block_fill(read_cpu, hit_vpn, hit_full_addr, 0, 1, RQ.entry[index].ip);
+							}
+							for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
+								if (!shadow_stlb_multi[k].lookup(hit_vpn)) {
+									shadow_stlb_multi[k].fill_if_missing(read_cpu, hit_vpn, 0, 1);
+								}
+							}
+						}
 						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && !knob_stlb_oracle)
 							RQ.entry[index].data = block[set][way].data;
 
@@ -1640,6 +1656,11 @@ void CACHE::handle_fill()
 					evict_stlb_block(stlb_block[set][way]);
 			}
 		}
+		if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_ANALYSIS) {
+			for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
+				shadow_stlb_multi[k].flush_all();
+			}
+		}
 	}
 
 	void CACHE::mark_translation_access(uint32_t set, uint32_t way, uint64_t pte_address, uint8_t ptw_level, bool rereference)
@@ -1672,6 +1693,265 @@ void CACHE::handle_fill()
 			block[set][way].access_footprint[type] |= 1u << ((byte_address >> 3) & 7);
 		if (rereference)
 			block[set][way].rereference_count++;
+	}
+
+	constexpr uint32_t CACHE::SHADOW_STLB_PTE_SIZES[3];
+
+	void CACHE::ShadowStlbBlock::init(uint32_t base_sets, uint32_t ways, uint32_t ptes)
+	{
+		ptes_per_block = ptes;
+		num_sets = (base_sets >= ptes) ? (base_sets / ptes) : 1;
+		num_ways = ways;
+		sets.assign(num_sets, std::vector<ShadowStlbEntry>(num_ways));
+		for (uint32_t s = 0; s < num_sets; ++s) {
+			for (uint32_t w = 0; w < num_ways; ++w) {
+				sets[s][w].lru = w;
+			}
+		}
+		reset_stats();
+	}
+
+	void CACHE::ShadowStlbBlock::reset_stats()
+	{
+		hits = 0;
+		misses = 0;
+		evictions = 0;
+		prefilled_ptes_total = 0;
+		prefilled_ptes_hit = 0;
+		for (int i = 0; i < 8; ++i) footprint[i] = 0;
+		for (int i = 0; i < 9; ++i) {
+			valid_entries_on_eviction[i] = 0;
+			for (int j = 0; j < 9; ++j) valid_footprint_matrix[i][j] = 0;
+		}
+		for (int i = 0; i < 6; ++i) rrc[i] = 0;
+		for (int b = 0; b < 3; ++b)
+			for (int r = 0; r < 7; ++r)
+				for (int fp = 0; fp < 8; ++fp)
+					non_compulsory_rrc_footprint[b][r][fp] = 0;
+		for (uint32_t s = 0; s < num_sets; ++s) {
+			for (uint32_t w = 0; w < num_ways; ++w) {
+				sets[s][w].accessed_mask = 0;
+				sets[s][w].rereference_count = 0;
+				sets[s][w].non_compulsory_hit_where = 0;
+			}
+		}
+	}
+
+	bool CACHE::ShadowStlbBlock::lookup(uint64_t vpn, bool update_lru)
+	{
+		if (num_sets == 0 || ptes_per_block == 0) return false;
+		const uint64_t block_vpn = vpn / ptes_per_block;
+		const uint32_t offset = vpn % 8;
+		const uint32_t set = static_cast<uint32_t>(block_vpn % num_sets);
+
+		for (uint32_t way = 0; way < num_ways; ++way) {
+			ShadowStlbEntry &entry = sets[set][way];
+			if (entry.valid_mask && entry.tag == block_vpn) {
+				for (uint32_t s = 0; s < ptes_per_block; ++s) {
+					if ((entry.valid_mask & (1u << s)) && entry.entry_offset_in_block[s] == offset) {
+						if (entry.prefilled_mask & (1u << s)) {
+							prefilled_ptes_hit++;
+							entry.prefilled_mask &= ~(1u << s);
+						}
+						entry.accessed_mask |= (1u << s);
+						entry.rereference_count++;
+						if (update_lru) {
+							for (uint32_t other = 0; other < num_ways; ++other)
+								if (sets[set][other].lru < entry.lru) sets[set][other].lru++;
+							entry.lru = 0;
+						}
+						hits++;
+						return true;
+					}
+				}
+			}
+		}
+		misses++;
+		return false;
+	}
+
+	void CACHE::ShadowStlbBlock::fill_if_missing(uint32_t owner_cpu, uint64_t vpn, uint8_t hit_where, uint8_t is_non_compulsory)
+	{
+		if (num_sets == 0 || ptes_per_block == 0) return;
+		const uint64_t block_vpn = vpn / ptes_per_block;
+		const uint32_t req_offset = vpn % 8;
+		const uint32_t set = static_cast<uint32_t>(block_vpn % num_sets);
+
+		int existing_way = -1;
+		int invalid_way = -1;
+		int lru_way = -1;
+		for (uint32_t w = 0; w < num_ways; ++w) {
+			if (sets[set][w].valid_mask && sets[set][w].tag == block_vpn) {
+				existing_way = static_cast<int>(w);
+				break;
+			}
+			if (!sets[set][w].valid_mask && invalid_way == -1) {
+				invalid_way = static_cast<int>(w);
+			}
+			if (sets[set][w].lru == num_ways - 1) {
+				lru_way = static_cast<int>(w);
+			}
+		}
+
+		// If the block already exists AND already contains req_offset, do not overwrite/reset it
+		if (existing_way != -1) {
+			ShadowStlbEntry &entry = sets[set][existing_way];
+			for (uint32_t s = 0; s < ptes_per_block; ++s) {
+				if ((entry.valid_mask & (1u << s)) && entry.entry_offset_in_block[s] == req_offset) {
+					return;
+				}
+			}
+			// Block exists (same block_vpn) but req_offset was not yet allocated earlier:
+			// fill only missing allocated slots within this sub-block without resetting existing slots
+			if (entry.non_compulsory_hit_where == 0 && is_non_compulsory && hit_where >= 2 && hit_where <= 4) {
+				entry.non_compulsory_hit_where = hit_where;
+			}
+			uint64_t block_vpn_addr = vpn / 8;
+			for (uint32_t offset = 0; offset < 8; ++offset) {
+				if ((ptes_per_block == 2 && (req_offset / 2) != (offset / 2)) ||
+				    (ptes_per_block == 4 && (req_offset / 4) != (offset / 4))) {
+					continue;
+				}
+				bool already_present = false;
+				for (uint32_t s = 0; s < ptes_per_block; ++s) {
+					if ((entry.valid_mask & (1u << s)) && entry.entry_offset_in_block[s] == offset) {
+						already_present = true;
+						break;
+					}
+				}
+				if (already_present) continue;
+				uint64_t ppn = 0;
+				if (lookup_allocated_pte(owner_cpu, block_vpn_addr * 8 + offset, &ppn)) {
+					for (uint32_t s = 0; s < ptes_per_block; ++s) {
+						if (!(entry.valid_mask & (1u << s))) {
+							entry.pte[s] = ppn;
+							entry.entry_offset_in_block[s] = offset;
+							entry.valid_mask |= (1u << s);
+							if (offset == req_offset) {
+								entry.accessed_mask |= (1u << s);
+							} else {
+								entry.prefilled_mask |= (1u << s);
+								prefilled_ptes_total++;
+							}
+							break;
+						}
+					}
+				}
+			}
+			for (uint32_t other = 0; other < num_ways; ++other)
+				if (other != static_cast<uint32_t>(existing_way) && sets[set][other].lru < entry.lru) sets[set][other].lru++;
+			entry.lru = 0;
+			return;
+		}
+
+		// Allocate a new way (invalid or LRU victim)
+		uint32_t way = (invalid_way != -1) ? static_cast<uint32_t>(invalid_way)
+		             : ((lru_way != -1) ? static_cast<uint32_t>(lru_way) : 0u);
+		ShadowStlbEntry &entry = sets[set][way];
+		if (entry.valid_mask) {
+			evict(entry);
+		}
+
+		entry.tag = block_vpn;
+		entry.valid_mask = 0;
+		entry.accessed_mask = 0;
+		entry.prefilled_mask = 0;
+		entry.rereference_count = 0;
+		entry.non_compulsory_hit_where = (is_non_compulsory && hit_where >= 2 && hit_where <= 4) ? hit_where : 0;
+
+		uint32_t sector_slot = 0;
+		uint64_t block_vpn_addr = vpn / 8;
+		for (uint32_t offset = 0; offset < 8 && sector_slot < ptes_per_block; ++offset) {
+			if ((ptes_per_block == 2 && (req_offset / 2) != (offset / 2)) ||
+			    (ptes_per_block == 4 && (req_offset / 4) != (offset / 4))) {
+				continue;
+			}
+			uint64_t ppn = 0;
+			if (lookup_allocated_pte(owner_cpu, block_vpn_addr * 8 + offset, &ppn)) {
+				entry.pte[sector_slot] = ppn;
+				entry.entry_offset_in_block[sector_slot] = offset;
+				entry.valid_mask |= (1u << sector_slot);
+				if (offset != req_offset) {
+					entry.prefilled_mask |= (1u << sector_slot);
+					prefilled_ptes_total++;
+				} else {
+					entry.accessed_mask |= (1u << sector_slot);
+				}
+				sector_slot++;
+			}
+		}
+
+		for (uint32_t other = 0; other < num_ways; ++other)
+			if (other != way && sets[set][other].lru < entry.lru) sets[set][other].lru++;
+		entry.lru = 0;
+	}
+
+	void CACHE::ShadowStlbBlock::invalidate(uint64_t vpn)
+	{
+		if (num_sets == 0 || ptes_per_block == 0) return;
+		const uint64_t block_vpn = vpn / ptes_per_block;
+		const uint32_t offset = vpn % 8;
+		const uint32_t set = static_cast<uint32_t>(block_vpn % num_sets);
+
+		for (uint32_t way = 0; way < num_ways; ++way) {
+			ShadowStlbEntry &entry = sets[set][way];
+			if (entry.valid_mask && entry.tag == block_vpn) {
+				for (uint32_t s = 0; s < ptes_per_block; ++s) {
+					if ((entry.valid_mask & (1u << s)) && entry.entry_offset_in_block[s] == offset) {
+						entry.valid_mask    &= ~(1u << s);
+						entry.accessed_mask &= ~(1u << s);
+						entry.prefilled_mask &= ~(1u << s);
+					}
+				}
+				if (!entry.valid_mask) {
+					evict(entry);
+				}
+			}
+		}
+	}
+
+	void CACHE::ShadowStlbBlock::evict(ShadowStlbEntry &entry)
+	{
+		uint8_t mask = entry.accessed_mask;
+		if (!mask) {
+			entry.non_compulsory_hit_where = 0;
+			return;
+		}
+		uint32_t fp = 0;
+		for (; mask; mask >>= 1) fp += mask & 1;
+		footprint[fp - 1]++;
+		evictions++;
+
+		uint32_t valid_cnt = 0;
+		for (uint32_t vmask = entry.valid_mask; vmask; vmask >>= 1) valid_cnt += vmask & 1;
+		valid_entries_on_eviction[valid_cnt]++;
+		valid_footprint_matrix[valid_cnt][fp]++;
+
+		if (entry.non_compulsory_hit_where >= 2 && entry.non_compulsory_hit_where <= 4) {
+			const uint32_t bound_idx = entry.non_compulsory_hit_where - 2;
+			const uint32_t rrc_idx = entry.rereference_count ? (1 + rrc_bucket(entry.rereference_count)) : 0;
+			non_compulsory_rrc_footprint[bound_idx][rrc_idx][fp - 1]++;
+		}
+
+		entry.accessed_mask = 0;
+		entry.prefilled_mask = 0;
+		entry.non_compulsory_hit_where = 0;
+
+		if (entry.rereference_count) {
+			rrc[rrc_bucket(entry.rereference_count)]++;
+			entry.rereference_count = 0;
+		}
+	}
+
+	void CACHE::ShadowStlbBlock::flush_all()
+	{
+		for (uint32_t s = 0; s < num_sets; ++s) {
+			for (uint32_t w = 0; w < num_ways; ++w) {
+				if (sets[s][w].valid_mask) {
+					evict(sets[s][w]);
+				}
+			}
+		}
 	}
 
 	bool CACHE::stlb_block_lookup(uint64_t vpn, uint64_t full_addr, uint64_t *ppn, bool update_lru)
@@ -2257,11 +2537,34 @@ void CACHE::handle_fill()
 	{
 		record_footprint_on_eviction(set, way);
 		if (cache_type == IS_STLB) {
-			stlb_block_fill(packet->cpu, packet->address, packet->full_addr, packet->hit_where, packet->is_non_compulsory, packet->ip);
-			
-			// If we are not in analysis mode, the stlb_block handles everything.
-			if (stlb_block_mode != STLB_BLOCK_ANALYSIS)
+			if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
+				// Avoid resetting an existing shadow entry that already hit on this VPN
+				uint64_t ignored_ppn;
+				bool already_in_shadow = false;
+				const uint64_t block_vpn = packet->address / STLB_PTES_PER_BLOCK;
+				const uint32_t offset = packet->address % 8;
+				const uint32_t bset = get_set(block_vpn);
+				for (uint32_t w = 0; w < NUM_WAY && !already_in_shadow; ++w) {
+					if (stlb_block[bset][w].valid_mask && stlb_block[bset][w].tag == block_vpn) {
+						for (uint32_t s = 0; s < STLB_PTES_PER_BLOCK; ++s) {
+							if ((stlb_block[bset][w].valid_mask & (1u << s)) && stlb_block[bset][w].entry_offset_in_block[s] == offset) {
+								already_in_shadow = true;
+								break;
+							}
+						}
+					}
+				}
+				(void)ignored_ppn;
+				if (!already_in_shadow) {
+					stlb_block_fill(packet->cpu, packet->address, packet->full_addr, packet->hit_where, packet->is_non_compulsory, packet->ip);
+				}
+				for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
+					shadow_stlb_multi[k].fill_if_missing(packet->cpu, packet->address, packet->hit_where, packet->is_non_compulsory);
+				}
+			} else {
+				stlb_block_fill(packet->cpu, packet->address, packet->full_addr, packet->hit_where, packet->is_non_compulsory, packet->ip);
 				return;
+			}
 		}
 
 #ifdef SANITY_CHECK
@@ -2415,8 +2718,14 @@ void CACHE::handle_fill()
 
 	int CACHE::invalidate_entry(uint64_t inval_addr, uint64_t full_addr)
 	{
-		if (cache_type == IS_STLB)
+		if (cache_type == IS_STLB) {
 			stlb_block_invalidate(inval_addr, full_addr);
+			if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
+				for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
+					shadow_stlb_multi[k].invalidate(inval_addr);
+				}
+			}
+		}
 		uint32_t set = get_set(inval_addr);
 		int match_way = -1;
 
@@ -3443,6 +3752,9 @@ void CACHE::handle_fill()
 					stlb_block_hits++;
 				else
 					stlb_block_misses++;
+				for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
+					shadow_stlb_multi[k].lookup(entry.address);
+				}
 			}
 			uint64_t pa = 0;
 			pair<int, int> answer;

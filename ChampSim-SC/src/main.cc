@@ -44,6 +44,30 @@ void write_csv_vector(ostream& csv, const string& key, const Labels& labels, con
 	csv << '\n';
 }
 
+struct EffectiveFootprintStats {
+	double avg_ptes = 0.0;        // Average accessed PTEs per evicted block: sum(f * fp[f-1]) / evictions
+	double slot_util_pct = 0.0;   // Effective footprint % of block capacity: 100 * avg_ptes / ptes_per_block
+	double valid_util_pct = 0.0;  // Effective footprint % of valid PTEs: 100 * sum(f * fp[f-1]) / sum(v * valid[v])
+};
+
+static EffectiveFootprintStats compute_effective_footprint(
+	const uint64_t *fp_hist, const uint64_t *valid_hist, uint64_t evictions, uint32_t ptes_per_block)
+{
+	EffectiveFootprintStats s;
+	if (evictions == 0 || ptes_per_block == 0) return s;
+	uint64_t total_accessed_ptes = 0;
+	for (uint32_t f = 1; f <= ptes_per_block; ++f)
+		total_accessed_ptes += static_cast<uint64_t>(f) * fp_hist[f - 1];
+	uint64_t total_valid_ptes = 0;
+	for (uint32_t v = 1; v <= ptes_per_block; ++v)
+		total_valid_ptes += static_cast<uint64_t>(v) * valid_hist[v];
+
+	s.avg_ptes = static_cast<double>(total_accessed_ptes) / static_cast<double>(evictions);
+	s.slot_util_pct = 100.0 * s.avg_ptes / static_cast<double>(ptes_per_block);
+	s.valid_util_pct = (total_valid_ptes == 0) ? 0.0 : (100.0 * static_cast<double>(total_accessed_ptes) / static_cast<double>(total_valid_ptes));
+	return s;
+}
+
 void write_csv_stats()
 {
 	ostream& csv = cout;
@@ -123,6 +147,16 @@ void write_csv_stats()
 			stlb_valid_labels.push_back(to_string(valid));
 		write_csv_vector(csv, prefix + stlb_mode_prefix + "_valid_entries_on_eviction", stlb_valid_labels,
 			ooo_cpu[cpu].STLB.stlb_valid_entries_on_eviction);
+		{
+			EffectiveFootprintStats ef = compute_effective_footprint(
+				ooo_cpu[cpu].STLB.stlb_block_footprint,
+				ooo_cpu[cpu].STLB.stlb_valid_entries_on_eviction,
+				ooo_cpu[cpu].STLB.stlb_block_evictions,
+				STLB_PTES_PER_BLOCK);
+			write_csv_scalar(csv, prefix + stlb_mode_prefix + "_effective_footprint_ptes", ef.avg_ptes);
+			write_csv_scalar(csv, prefix + stlb_mode_prefix + "_effective_footprint_pct", ef.slot_util_pct);
+			write_csv_scalar(csv, prefix + stlb_mode_prefix + "_effective_footprint_vs_valid_pct", ef.valid_util_pct);
+		}
 
 		csv << stlb_mode_prefix << "_VALID_FOOTPRINT_MATRIX," << cpu << "\nvalid";
 		for (uint32_t fp = 0; fp <= STLB_PTES_PER_BLOCK; ++fp) csv << ",fp" << fp;
@@ -157,6 +191,69 @@ void write_csv_stats()
 			write_csv_scalar(csv, prefix + "SHADOW_STLB_prefilled_ptes_hit", ooo_cpu[cpu].STLB.shadow_stlb_prefilled_ptes_hit);
 			double shadow_prefilled_accuracy = (ooo_cpu[cpu].STLB.shadow_stlb_prefilled_ptes_total == 0) ? 0.0 : (100.0 * ooo_cpu[cpu].STLB.shadow_stlb_prefilled_ptes_hit / ooo_cpu[cpu].STLB.shadow_stlb_prefilled_ptes_total);
 			write_csv_scalar(csv, prefix + "SHADOW_STLB_prefilled_accuracy_percent", shadow_prefilled_accuracy);
+
+			// Emit CSV stats for all 3 parallel shadow STLB block sizes (2, 4, and 8 PTEs/block)
+			const char* stlb_bound_names_shadow[3] = {"L2_BOUND", "LLC_BOUND", "DRAM_BOUND"};
+			const vector<string> stlb_rrc_labels_shadow{"0", "1", "2", "4", "8", "16", "32"};
+			for (uint32_t k = 0; k < CACHE::NUM_SHADOW_STLB_CONFIGS; ++k) {
+				const auto &sh = ooo_cpu[cpu].STLB.shadow_stlb_multi[k];
+				const uint32_t N = sh.ptes_per_block;
+				const string tag = "SHADOW_STLB_" + to_string(N) + "pte";
+				write_csv_scalar(csv, prefix + tag + "_sets", sh.num_sets);
+				write_csv_scalar(csv, prefix + tag + "_ways", sh.num_ways);
+				write_csv_scalar(csv, prefix + tag + "_hits", sh.hits);
+				write_csv_scalar(csv, prefix + tag + "_misses", sh.misses);
+				write_csv_vector(csv, prefix + tag + "_rrc", rrc_labels, sh.rrc);
+				write_csv_scalar(csv, prefix + tag + "_block_footprint_evictions", sh.evictions);
+
+				csv << prefix + tag + "_block_footprint";
+				for (uint32_t fp = 1; fp <= N; ++fp) csv << ',' << fp;
+				csv << '\n' << prefix + tag + "_block_footprint";
+				for (uint32_t fp = 0; fp < N; ++fp) csv << ',' << sh.footprint[fp];
+				csv << '\n';
+
+				csv << prefix + tag + "_valid_entries_on_eviction";
+				for (uint32_t v = 0; v <= N; ++v) csv << ',' << v;
+				csv << '\n' << prefix + tag + "_valid_entries_on_eviction";
+				for (uint32_t v = 0; v <= N; ++v) csv << ',' << sh.valid_entries_on_eviction[v];
+				csv << '\n';
+
+				{
+					EffectiveFootprintStats ef = compute_effective_footprint(
+						sh.footprint, sh.valid_entries_on_eviction, sh.evictions, N);
+					write_csv_scalar(csv, prefix + tag + "_effective_footprint_ptes", ef.avg_ptes);
+					write_csv_scalar(csv, prefix + tag + "_effective_footprint_pct", ef.slot_util_pct);
+					write_csv_scalar(csv, prefix + tag + "_effective_footprint_vs_valid_pct", ef.valid_util_pct);
+				}
+
+				csv << tag << "_VALID_FOOTPRINT_MATRIX," << cpu << "\nvalid";
+				for (uint32_t fp = 0; fp <= N; ++fp) csv << ",fp" << fp;
+				csv << "\n";
+				for (uint32_t v = 0; v <= N; ++v) {
+					csv << v;
+					for (uint32_t fp = 0; fp <= N; ++fp)
+						csv << ',' << sh.valid_footprint_matrix[v][fp];
+					csv << '\n';
+				}
+
+				write_csv_scalar(csv, prefix + tag + "_prefilled_ptes_total", sh.prefilled_ptes_total);
+				write_csv_scalar(csv, prefix + tag + "_prefilled_ptes_hit", sh.prefilled_ptes_hit);
+				double acc = (sh.prefilled_ptes_total == 0) ? 0.0 : (100.0 * sh.prefilled_ptes_hit / sh.prefilled_ptes_total);
+				write_csv_scalar(csv, prefix + tag + "_prefilled_accuracy_percent", acc);
+
+				for (uint32_t b = 0; b < 3; ++b) {
+					csv << "RRC_FOOTPRINT," << tag << "_NON_COMPULSORY_" << stlb_bound_names_shadow[b] << ",cpu," << cpu << '\n';
+					csv << "rrc";
+					for (uint32_t fp = 1; fp <= N; ++fp) csv << ',' << fp;
+					csv << '\n';
+					for (uint32_t r = 0; r < 7; ++r) {
+						csv << "rrc" << stlb_rrc_labels_shadow[r];
+						for (uint32_t fp = 0; fp < N; ++fp)
+							csv << ',' << sh.non_compulsory_rrc_footprint[b][r][fp];
+						csv << '\n';
+					}
+				}
+			}
 		}
 		write_csv_scalar(csv, prefix + "STLB_compulsory_misses", ooo_cpu[cpu].STLB.stlb_compulsory_misses);
 		write_csv_scalar(csv, prefix + "STLB_non_compulsory_misses", ooo_cpu[cpu].STLB.stlb_non_compulsory_misses);
@@ -481,6 +578,18 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 		for (int footprint = 0; footprint < STLB_PTES_PER_BLOCK; ++footprint)
 			cout << ' ' << cache->stlb_block_footprint[footprint];
 		cout << endl;
+		{
+			EffectiveFootprintStats ef = compute_effective_footprint(
+				cache->stlb_block_footprint, cache->stlb_valid_entries_on_eviction,
+				cache->stlb_block_evictions, STLB_PTES_PER_BLOCK);
+			const string ef_label = (stlb_block_mode == STLB_BLOCK_DETAIL)
+				? "STLB DETAIL EFFECTIVE FOOTPRINT"
+				: ((stlb_block_mode == STLB_BLOCK_SPARSITY)
+					? "STLB SPARSITY EFFECTIVE FOOTPRINT"
+					: "SHADOW STLB BLOCK EFFECTIVE FOOTPRINT");
+			cout << ef_label << ": " << ef.avg_ptes << " / " << STLB_PTES_PER_BLOCK
+			     << " PTEs (" << ef.slot_util_pct << "% of block, " << ef.valid_util_pct << "% of valid)" << endl;
+		}
 		cout << "SHADOW STLB BLOCK VALID ENTRIES ON EVICTION (0.." << STLB_PTES_PER_BLOCK << "):";
 		for (int valid = 0; valid <= STLB_PTES_PER_BLOCK; ++valid)
 			cout << ' ' << cache->stlb_valid_entries_on_eviction[valid];
@@ -518,6 +627,37 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 			cout << "SHADOW STLB PREFILLED PTES HIT: " << cache->shadow_stlb_prefilled_ptes_hit << endl;
 			double shadow_prefilled_acc = (cache->shadow_stlb_prefilled_ptes_total == 0) ? 0.0 : (100.0 * cache->shadow_stlb_prefilled_ptes_hit / cache->shadow_stlb_prefilled_ptes_total);
 			cout << "SHADOW STLB PREFILLED HIT ACCURACY: " << shadow_prefilled_acc << "%" << endl;
+
+			// Print all 3 parallel shadow STLB block sizes (2, 4, and 8 PTEs/block)
+			for (uint32_t k = 0; k < CACHE::NUM_SHADOW_STLB_CONFIGS; ++k) {
+				const auto &sh = cache->shadow_stlb_multi[k];
+				const uint32_t N = sh.ptes_per_block;
+				cout << "--- SHADOW STLB [" << N << " PTE/block, " << sh.num_sets << " sets x " << sh.num_ways << " ways] ---" << endl;
+				cout << "SHADOW STLB (" << N << "PTE) HITS: " << sh.hits << " MISSES: " << sh.misses << endl;
+				cout << "SHADOW STLB (" << N << "PTE) EVICTIONS: " << sh.evictions << endl;
+				cout << "SHADOW STLB (" << N << "PTE) FOOTPRINT (PTEs 1.." << N << "):";
+				for (uint32_t fp = 0; fp < N; ++fp) cout << ' ' << sh.footprint[fp];
+				cout << endl;
+				{
+					EffectiveFootprintStats ef = compute_effective_footprint(
+						sh.footprint, sh.valid_entries_on_eviction, sh.evictions, N);
+					cout << "SHADOW STLB (" << N << "PTE) EFFECTIVE FOOTPRINT: " << ef.avg_ptes << " / " << N
+					     << " PTEs (" << ef.slot_util_pct << "% of block, " << ef.valid_util_pct << "% of valid)" << endl;
+				}
+				cout << "SHADOW STLB (" << N << "PTE) VALID ENTRIES ON EVICTION (0.." << N << "):";
+				for (uint32_t v = 0; v <= N; ++v) cout << ' ' << sh.valid_entries_on_eviction[v];
+				cout << endl;
+				cout << "SHADOW STLB (" << N << "PTE) VALID x FOOTPRINT MATRIX (rows=valid 0.." << N << ", cols=footprint 0.." << N << "):" << endl;
+				for (uint32_t v = 0; v <= N; ++v) {
+					cout << "  valid " << v << ":";
+					for (uint32_t fp = 0; fp <= N; ++fp) cout << ' ' << sh.valid_footprint_matrix[v][fp];
+					cout << endl;
+				}
+				cout << "SHADOW STLB (" << N << "PTE) PREFILLED PTES TOTAL: " << sh.prefilled_ptes_total << endl;
+				cout << "SHADOW STLB (" << N << "PTE) PREFILLED PTES HIT: " << sh.prefilled_ptes_hit << endl;
+				double acc = (sh.prefilled_ptes_total == 0) ? 0.0 : (100.0 * sh.prefilled_ptes_hit / sh.prefilled_ptes_total);
+				cout << "SHADOW STLB (" << N << "PTE) PREFILLED HIT ACCURACY: " << acc << "%" << endl;
+			}
 		}
 		cout << "STLB COMPULSORY MISSES: " << cache->stlb_compulsory_misses << " NON-COMPULSORY MISSES: " << cache->stlb_non_compulsory_misses << endl;
 		cout << "STLB NON-COMPULSORY LEAF L2 HITS: " << cache->stlb_non_compulsory_leaf_l2_hits
@@ -786,6 +926,9 @@ void reset_cache_stats(uint32_t cpu, CACHE *cache)
 				cache->stlb_block[set][way].rereference_count = 0;
 				cache->stlb_block[set][way].non_compulsory_hit_where = 0;
 			}
+		for (uint32_t k = 0; k < CACHE::NUM_SHADOW_STLB_CONFIGS; ++k) {
+			cache->shadow_stlb_multi[k].reset_stats();
+		}
 
 		cache->bpbp[0] = 0;
 		cache->bpbp[1] = 0;
