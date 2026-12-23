@@ -18,9 +18,13 @@ class BLOCK {
 			prefetch,
 			dirty,
 			used,
+			stlb_poll_spec,
+			stlb_poll_demand_reused,
 			ptw_level,
 			translation_footprint,
 			access_footprint[3];
+
+		uint64_t stlb_poll_demand_id;
 
 		int delta,
 		    depth,
@@ -55,6 +59,9 @@ class BLOCK {
 			prefetch = 0;
 			dirty = 0;
 			used = 0;
+			stlb_poll_spec = 0;
+			stlb_poll_demand_reused = 0;
+			stlb_poll_demand_id = 0;
 			ptw_level = UINT8_MAX;
 			translation_footprint = 0;
 			translation_rereference_count = 0;

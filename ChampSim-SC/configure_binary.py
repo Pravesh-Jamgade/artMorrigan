@@ -345,8 +345,12 @@ def configure(c: configparser.ConfigParser, config_path: Path) -> list[str]:
         replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SECTOR_WIDTH", get("decoupled_stlb", "sector_width"))
         replace_define("inc/cache.h", "DEFAULT_DECOUPLED_INIT_WIDTH", get("decoupled_stlb", "initial_insertion_width"))
         replace_define("inc/cache.h", "DEFAULT_DECOUPLED_STLB_LATENCY", get("decoupled_stlb", "lookup_latency"))
-        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_PTE_REPL", f'"{get("decoupled_stlb", "pte_replacement")}"')
-        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SECTOR_REPL", f'"{get("decoupled_stlb", "sector_replacement")}"')
+        pte_repl = get("decoupled_stlb", "aux_replacement") if c.has_option("decoupled_stlb", "aux_replacement") else get("decoupled_stlb", "pte_replacement")
+        sec_repl = get("decoupled_stlb", "tag_replacement") if c.has_option("decoupled_stlb", "tag_replacement") else get("decoupled_stlb", "sector_replacement")
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_PTE_REPL", f'"{pte_repl}"')
+        replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SECTOR_REPL", f'"{sec_repl}"')
+        if c.has_option("decoupled_stlb", "rrip_bits"):
+            replace_define("inc/cache.h", "DEFAULT_DECOUPLED_RRIP_BITS", get("decoupled_stlb", "rrip_bits"))
         replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SPEC_RECENCY", f'"{get("decoupled_stlb", "speculative_recency")}"')
         replace_define("inc/cache.h", "DEFAULT_DECOUPLED_REVERSE_MAP", f'"{get("decoupled_stlb", "reverse_mapping")}"')
 

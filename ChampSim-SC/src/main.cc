@@ -242,8 +242,11 @@ void write_csv_stats()
 
 				write_csv_scalar(csv, prefix + tag + "_prefilled_ptes_total", sh.prefilled_ptes_total);
 				write_csv_scalar(csv, prefix + tag + "_prefilled_ptes_hit", sh.prefilled_ptes_hit);
+				write_csv_scalar(csv, prefix + tag + "_prefilled_ptes_evicted_unused", sh.prefilled_ptes_evicted_unused);
 				double acc = (sh.prefilled_ptes_total == 0) ? 0.0 : (100.0 * sh.prefilled_ptes_hit / sh.prefilled_ptes_total);
+				double waste = (sh.prefilled_ptes_total == 0) ? 0.0 : (100.0 * sh.prefilled_ptes_evicted_unused / sh.prefilled_ptes_total);
 				write_csv_scalar(csv, prefix + tag + "_prefilled_accuracy_percent", acc);
+				write_csv_scalar(csv, prefix + tag + "_prefilled_waste_percent", waste);
 
 				for (uint32_t b = 0; b < 3; ++b) {
 					csv << "RRC_FOOTPRINT," << tag << "_NON_COMPULSORY_" << stlb_bound_names_shadow[b] << ",cpu," << cpu << '\n';
@@ -258,6 +261,46 @@ void write_csv_stats()
 					}
 				}
 			}
+		}
+		// Unified cross-design STLB pollution metrics (all STLB designs: baseline/P2TLB, detail, sparsity, decoupled)
+		{
+			if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+				ooo_cpu[cpu].STLB.stlb_pollution.sync_from_decoupled(ooo_cpu[cpu].STLB.decoupled_stlb.stats());
+			}
+			const auto &pol = ooo_cpu[cpu].STLB.stlb_pollution;
+			const double induced_pct = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.induced_pollution_misses / pol.eval_misses);
+			const double direct_pct  = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.direct_pollution_misses / pol.eval_misses);
+			const double spec_acc    = (pol.spec_ptes_inserted == 0) ? 0.0 : (100.0 * pol.spec_ptes_hit / pol.spec_ptes_inserted);
+			const double spec_waste  = (pol.spec_ptes_inserted == 0) ? 0.0 : (100.0 * pol.spec_ptes_evicted_unused / pol.spec_ptes_inserted);
+			const double dead_pct    = (pol.demand_ptes_evicted == 0) ? 0.0 : (100.0 * pol.dead_demand_evictions / pol.demand_ptes_evicted);
+			const double dead_mpct   = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.dead_entry_pollution_misses / pol.eval_misses);
+			const int64_t net_saved  = static_cast<int64_t>(pol.saved_misses) - static_cast<int64_t>(pol.induced_pollution_misses);
+
+			write_csv_scalar(csv, prefix + "STLB_pollution_ref_sets", pol.ref_num_sets);
+			write_csv_scalar(csv, prefix + "STLB_pollution_ref_ways", pol.ref_num_ways);
+			write_csv_scalar(csv, prefix + "STLB_pollution_demand_accesses", pol.demand_accesses);
+			write_csv_scalar(csv, prefix + "STLB_pollution_eval_hits", pol.eval_hits);
+			write_csv_scalar(csv, prefix + "STLB_pollution_eval_misses", pol.eval_misses);
+			write_csv_scalar(csv, prefix + "STLB_pollution_baseline_hits", pol.baseline_hits);
+			write_csv_scalar(csv, prefix + "STLB_pollution_baseline_misses", pol.baseline_misses);
+			write_csv_scalar(csv, prefix + "STLB_pollution_induced_misses", pol.induced_pollution_misses);
+			write_csv_scalar(csv, prefix + "STLB_pollution_saved_misses", pol.saved_misses);
+			write_csv_scalar(csv, prefix + "STLB_pollution_net_misses_saved", net_saved);
+			write_csv_scalar(csv, prefix + "STLB_pollution_induced_miss_pct", induced_pct);
+			write_csv_scalar(csv, prefix + "STLB_pollution_direct_spec_displacements", pol.direct_spec_displacements);
+			write_csv_scalar(csv, prefix + "STLB_pollution_direct_misses", pol.direct_pollution_misses);
+			write_csv_scalar(csv, prefix + "STLB_pollution_direct_miss_pct", direct_pct);
+			write_csv_scalar(csv, prefix + "STLB_pollution_spec_ptes_inserted", pol.spec_ptes_inserted);
+			write_csv_scalar(csv, prefix + "STLB_pollution_spec_ptes_hit", pol.spec_ptes_hit);
+			write_csv_scalar(csv, prefix + "STLB_pollution_spec_ptes_evicted_unused", pol.spec_ptes_evicted_unused);
+			write_csv_scalar(csv, prefix + "STLB_pollution_spec_pte_accuracy_pct", spec_acc);
+			write_csv_scalar(csv, prefix + "STLB_pollution_spec_pte_waste_pct", spec_waste);
+			write_csv_scalar(csv, prefix + "STLB_pollution_demand_ptes_evicted", pol.demand_ptes_evicted);
+			write_csv_scalar(csv, prefix + "STLB_pollution_dead_demand_evictions", pol.dead_demand_evictions);
+			write_csv_scalar(csv, prefix + "STLB_pollution_dead_demand_eviction_pct", dead_pct);
+			write_csv_scalar(csv, prefix + "STLB_pollution_dead_entry_displacements", pol.dead_entry_displacements);
+			write_csv_scalar(csv, prefix + "STLB_pollution_dead_entry_misses", pol.dead_entry_pollution_misses);
+			write_csv_scalar(csv, prefix + "STLB_pollution_dead_entry_miss_pct", dead_mpct);
 		}
 		write_csv_scalar(csv, prefix + "STLB_compulsory_misses", ooo_cpu[cpu].STLB.stlb_compulsory_misses);
 		write_csv_scalar(csv, prefix + "STLB_non_compulsory_misses", ooo_cpu[cpu].STLB.stlb_non_compulsory_misses);
@@ -666,9 +709,45 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 				}
 				cout << "SHADOW STLB (" << N << "PTE) PREFILLED PTES TOTAL: " << sh.prefilled_ptes_total << endl;
 				cout << "SHADOW STLB (" << N << "PTE) PREFILLED PTES HIT: " << sh.prefilled_ptes_hit << endl;
+				cout << "SHADOW STLB (" << N << "PTE) PREFILLED PTES EVICTED UNUSED: " << sh.prefilled_ptes_evicted_unused << endl;
 				double acc = (sh.prefilled_ptes_total == 0) ? 0.0 : (100.0 * sh.prefilled_ptes_hit / sh.prefilled_ptes_total);
-				cout << "SHADOW STLB (" << N << "PTE) PREFILLED HIT ACCURACY: " << acc << "%" << endl;
+				double waste = (sh.prefilled_ptes_total == 0) ? 0.0 : (100.0 * sh.prefilled_ptes_evicted_unused / sh.prefilled_ptes_total);
+				cout << "SHADOW STLB (" << N << "PTE) PREFILLED HIT ACCURACY: " << acc << "%  WASTE: " << waste << "%" << endl;
 			}
+		}
+		// Unified cross-design STLB pollution summary (printed for ALL STLB designs)
+		{
+			if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+				cache->stlb_pollution.sync_from_decoupled(cache->decoupled_stlb.stats());
+			}
+			const auto &pol = cache->stlb_pollution;
+			const double induced_pct = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.induced_pollution_misses / pol.eval_misses);
+			const double direct_pct  = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.direct_pollution_misses / pol.eval_misses);
+			const double spec_acc    = (pol.spec_ptes_inserted == 0) ? 0.0 : (100.0 * pol.spec_ptes_hit / pol.spec_ptes_inserted);
+			const double spec_waste  = (pol.spec_ptes_inserted == 0) ? 0.0 : (100.0 * pol.spec_ptes_evicted_unused / pol.spec_ptes_inserted);
+			const double dead_pct    = (pol.demand_ptes_evicted == 0) ? 0.0 : (100.0 * pol.dead_demand_evictions / pol.demand_ptes_evicted);
+			const double dead_mpct   = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.dead_entry_pollution_misses / pol.eval_misses);
+			const int64_t net_saved  = static_cast<int64_t>(pol.saved_misses) - static_cast<int64_t>(pol.induced_pollution_misses);
+
+			cout << "STLB POLLUTION (ref demand-only 1-PTE LRU: " << pol.ref_num_sets << " sets x " << pol.ref_num_ways << " ways):" << endl;
+			cout << "  DEMAND ACCESSES: " << pol.demand_accesses
+			     << "  EVAL MISSES: " << pol.eval_misses
+			     << "  BASELINE MISSES: " << pol.baseline_misses << endl;
+			cout << "  INDUCED POLLUTION MISSES: " << pol.induced_pollution_misses
+			     << " (" << induced_pct << "% of eval misses)"
+			     << "  SAVED MISSES: " << pol.saved_misses
+			     << "  NET SAVED: " << net_saved << endl;
+			cout << "  DIRECT SPEC DISPLACEMENTS: " << pol.direct_spec_displacements
+			     << "  DIRECT POLLUTION MISSES: " << pol.direct_pollution_misses
+			     << " (" << direct_pct << "% of eval misses)" << endl;
+			cout << "  SPEC PTES INSERTED: " << pol.spec_ptes_inserted
+			     << "  USEFUL HIT: " << pol.spec_ptes_hit << " (" << spec_acc << "%)"
+			     << "  EVICTED UNUSED: " << pol.spec_ptes_evicted_unused << " (" << spec_waste << "%)" << endl;
+			cout << "  NORMAL (DEAD-DEMAND) EVICTIONS: " << pol.dead_demand_evictions
+			     << " / " << pol.demand_ptes_evicted << " (" << dead_pct << "% dead-on-arrival)" << endl;
+			cout << "  DEAD-ENTRY DISPLACEMENTS: " << pol.dead_entry_displacements
+			     << "  DEAD-ENTRY POLLUTION MISSES: " << pol.dead_entry_pollution_misses
+			     << " (" << dead_mpct << "% of eval misses)" << endl;
 		}
 		cout << "STLB COMPULSORY MISSES: " << cache->stlb_compulsory_misses << " NON-COMPULSORY MISSES: " << cache->stlb_non_compulsory_misses << endl;
 		cout << "STLB NON-COMPULSORY LEAF L2 HITS: " << cache->stlb_non_compulsory_leaf_l2_hits
@@ -933,10 +1012,17 @@ void reset_cache_stats(uint32_t cpu, CACHE *cache)
 		}
 		for (uint32_t set = 0; set < cache->NUM_SET; ++set)
 			for (uint32_t way = 0; way < cache->NUM_WAY; ++way) {
+				cache->block[set][way].stlb_poll_spec = 0;
+				cache->block[set][way].stlb_poll_demand_id = 0;
+				cache->block[set][way].stlb_poll_demand_reused = 0;
 				cache->stlb_block[set][way].accessed_mask = 0;
+				cache->stlb_block[set][way].pollution_spec_mask = 0;
+				cache->stlb_block[set][way].demand_reused_mask = 0;
+				for (int s = 0; s < STLB_PTES_PER_BLOCK; ++s) cache->stlb_block[set][way].demand_id[s] = 0;
 				cache->stlb_block[set][way].rereference_count = 0;
 				cache->stlb_block[set][way].non_compulsory_hit_where = 0;
 			}
+		cache->stlb_pollution.reset_stats();
 		for (uint32_t k = 0; k < CACHE::NUM_SHADOW_STLB_CONFIGS; ++k) {
 			cache->shadow_stlb_multi[k].reset_stats();
 		}
@@ -2340,6 +2426,7 @@ int main(int argc, char** argv)
 	g_decoupled_stlb_cfg.sector_width            = DEFAULT_DECOUPLED_SECTOR_WIDTH;
 	g_decoupled_stlb_cfg.initial_insertion_width = DEFAULT_DECOUPLED_INIT_WIDTH;
 	g_decoupled_stlb_cfg.lookup_latency          = DEFAULT_DECOUPLED_STLB_LATENCY;
+	g_decoupled_stlb_cfg.rrip_bits               = DEFAULT_DECOUPLED_RRIP_BITS;
 	safar::parse_pte_replacement(DEFAULT_DECOUPLED_PTE_REPL, g_decoupled_stlb_cfg.pte_replacement);
 	safar::parse_sector_replacement(DEFAULT_DECOUPLED_SECTOR_REPL, g_decoupled_stlb_cfg.sector_replacement);
 	safar::parse_spec_insert_policy(DEFAULT_DECOUPLED_SPEC_RECENCY, g_decoupled_stlb_cfg.spec_insert_policy);
@@ -2360,6 +2447,7 @@ int main(int argc, char** argv)
 		OPT_DECOUPLED_LATENCY,
 		OPT_DECOUPLED_PTE_REPL,
 		OPT_DECOUPLED_SECTOR_REPL,
+		OPT_DECOUPLED_RRIP_BITS,
 		OPT_DECOUPLED_SPEC_RECENCY,
 		OPT_DECOUPLED_REVERSE_MAP
 	};
@@ -2411,7 +2499,10 @@ int main(int argc, char** argv)
 			{"decoupled_init_width", required_argument, 0, OPT_DECOUPLED_INIT_WIDTH},
 			{"decoupled_stlb_latency", required_argument, 0, OPT_DECOUPLED_LATENCY},
 			{"decoupled_pte_repl", required_argument, 0, OPT_DECOUPLED_PTE_REPL},
+			{"decoupled_aux_repl", required_argument, 0, OPT_DECOUPLED_PTE_REPL},
 			{"decoupled_sector_repl", required_argument, 0, OPT_DECOUPLED_SECTOR_REPL},
+			{"decoupled_tag_repl", required_argument, 0, OPT_DECOUPLED_SECTOR_REPL},
+			{"decoupled_rrip_bits", required_argument, 0, OPT_DECOUPLED_RRIP_BITS},
 			{"decoupled_spec_recency", required_argument, 0, OPT_DECOUPLED_SPEC_RECENCY},
 			{"decoupled_reverse_map", required_argument, 0, OPT_DECOUPLED_REVERSE_MAP},
 			{0, 0, 0, 0}      
@@ -2593,15 +2684,18 @@ int main(int argc, char** argv)
 				break;
 			case OPT_DECOUPLED_PTE_REPL:
 				if (!safar::parse_pte_replacement(optarg, g_decoupled_stlb_cfg.pte_replacement)) {
-					cerr << "Invalid --decoupled_pte_repl (expected LRU): " << optarg << endl;
+					cerr << "Invalid --decoupled_pte_repl / --decoupled_aux_repl (expected LRU or RRIP): " << optarg << endl;
 					return 1;
 				}
 				break;
 			case OPT_DECOUPLED_SECTOR_REPL:
 				if (!safar::parse_sector_replacement(optarg, g_decoupled_stlb_cfg.sector_replacement)) {
-					cerr << "Invalid --decoupled_sector_repl: " << optarg << endl;
+					cerr << "Invalid --decoupled_sector_repl / --decoupled_tag_repl (expected LRU, RRIP, OLDEST_PTE, YOUNGEST_PTE, AVERAGE_PTE_AGE, or MINIMUM_OCCUPANCY): " << optarg << endl;
 					return 1;
 				}
+				break;
+			case OPT_DECOUPLED_RRIP_BITS:
+				g_decoupled_stlb_cfg.rrip_bits = static_cast<uint32_t>(atoi(optarg));
 				break;
 			case OPT_DECOUPLED_SPEC_RECENCY:
 				if (!safar::parse_spec_insert_policy(optarg, g_decoupled_stlb_cfg.spec_insert_policy)) {
@@ -2894,6 +2988,7 @@ int main(int argc, char** argv)
 				ooo_cpu[i].STLB.LATENCY = g_decoupled_stlb_cfg.lookup_latency;
 			}
 		}
+		ooo_cpu[i].STLB.init_stlb_pollution();
 		ooo_cpu[i].STLB.stlb_prefetcher_initialize();
 
 		// PRIVATE CACHE

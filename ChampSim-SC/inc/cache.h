@@ -5,6 +5,7 @@
 #include "lamp.h"
 #include "decoupled_stlb.h"
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 #include <iterator>
 
@@ -27,6 +28,7 @@ enum STLB_BLOCK_MODE { STLB_BLOCK_ANALYSIS, STLB_BLOCK_DETAIL, STLB_BLOCK_SPARSI
 #define DEFAULT_DECOUPLED_STLB_LATENCY STLB_LATENCY
 #define DEFAULT_DECOUPLED_PTE_REPL "LRU"
 #define DEFAULT_DECOUPLED_SECTOR_REPL "SECTOR_LRU"
+#define DEFAULT_DECOUPLED_RRIP_BITS 2
 #define DEFAULT_DECOUPLED_SPEC_RECENCY "BELOW_DEMAND"
 #define DEFAULT_DECOUPLED_REVERSE_MAP "bitmap_scan"
 enum PTW_BOUND_MODE { PTW_BOUND_NONE = 0, PTW_BOUND_DRAM = 1, PTW_BOUND_LLC = 2, PTW_BOUND_ALL = 3 };
@@ -230,19 +232,21 @@ class CACHE : public MEMORY {
 		// STLB block entry supporting standard (consecutive) and sparse (footprint-driven) modes
 		struct STLB_BLOCK_ENTRY {
 			uint64_t tag, pte[STLB_PTES_PER_BLOCK];
+			uint64_t demand_id[STLB_PTES_PER_BLOCK];
 			// stlb_sparsity: Stores the 3-bit offset (0..7 within 8-PTE PT block) for each sector slot
 			uint8_t entry_offset_in_block[STLB_PTES_PER_BLOCK];
 			uint32_t lru, rereference_count;
-			uint8_t valid_mask, accessed_mask, prefilled_mask;
+			uint8_t valid_mask, accessed_mask, prefilled_mask, pollution_spec_mask, demand_reused_mask;
 			uint8_t non_compulsory_hit_where; // 0 = compulsory or L1D/PWC, 2 = L2C, 3 = LLC, 4 = DRAM
 			uint8_t predicted_costly : 1;
 			uint8_t prediction_valid : 1;
 			uint8_t leaf_source; // 2: L2, 3: LLC, 4: DRAM
 			uint64_t ip;
-			STLB_BLOCK_ENTRY() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), non_compulsory_hit_where(0),
+			STLB_BLOCK_ENTRY() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), pollution_spec_mask(0), demand_reused_mask(0), non_compulsory_hit_where(0),
 			                     predicted_costly(0), prediction_valid(0), leaf_source(0), ip(0) {
 				for (int i = 0; i < STLB_PTES_PER_BLOCK; ++i) {
 					pte[i] = 0;
+					demand_id[i] = 0;
 					entry_offset_in_block[i] = 0;
 				}
 			}
@@ -260,8 +264,9 @@ class CACHE : public MEMORY {
 			uint8_t  valid_mask;
 			uint8_t  accessed_mask;
 			uint8_t  prefilled_mask;
+			uint8_t  roi_prefilled_mask;
 			uint8_t  non_compulsory_hit_where;
-			ShadowStlbEntry() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), non_compulsory_hit_where(0) {
+			ShadowStlbEntry() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), roi_prefilled_mask(0), non_compulsory_hit_where(0) {
 				for (int i = 0; i < 8; ++i) {
 					pte[i] = 0;
 					entry_offset_in_block[i] = 0;
@@ -283,6 +288,7 @@ class CACHE : public MEMORY {
 			uint64_t valid_footprint_matrix[9][9] = {{0}};
 			uint64_t prefilled_ptes_total = 0;
 			uint64_t prefilled_ptes_hit = 0;
+			uint64_t prefilled_ptes_evicted_unused = 0;
 			uint64_t rrc[6] = {0};
 			uint64_t non_compulsory_rrc_footprint[3][7][8] = {{{0}}};
 
@@ -291,12 +297,101 @@ class CACHE : public MEMORY {
 			bool lookup(uint64_t vpn, bool update_lru = true);
 			void fill_if_missing(uint32_t owner_cpu, uint64_t vpn, uint8_t hit_where = 0, uint8_t is_non_compulsory = 0);
 			void invalidate(uint64_t vpn);
-			void evict(ShadowStlbEntry &entry);
+			void evict(ShadowStlbEntry &entry, bool is_flush = false);
 			void flush_all();
 		};
 		static constexpr uint32_t NUM_SHADOW_STLB_CONFIGS = 3;
 		static constexpr uint32_t SHADOW_STLB_PTE_SIZES[3] = {2, 4, 8};
 		ShadowStlbBlock shadow_stlb_multi[NUM_SHADOW_STLB_CONFIGS];
+
+		// =====================================================================
+		// Unified Cross-Design STLB Pollution Tracker
+		// Works identically across ALL STLB architectures in ChampSim-SC:
+		//   - Conventional 1-PTE STLB (baseline / no prefetcher / PQ / P2TLB)
+		//   - Conventional Fixed-Width Sectored STLB (detail: 1, 2, 4, 8 PTEs)
+		//   - Footprint-Driven Sparsity Sectored STLB (sparsity)
+		//   - SAFAR Decoupled Variable-Width Sectored STLB (decoupled)
+		//
+		// Tracks three complementary pillars:
+		//   1. Counterfactual Pollution vs. Equal-PTE-Capacity Demand-Only 1-PTE LRU STLB:
+		//        induced_pollution_misses (eval MISS while baseline HIT)
+		//        saved_misses             (eval HIT  while baseline MISS)
+		//        Identity: eval_misses - baseline_misses == induced_pollution_misses - saved_misses
+		//   2. Direct Speculative Displacement Filter (Srinath HPCA'07 style):
+		//        direct_spec_displacements & direct_pollution_misses
+		//   3. Speculative PTE Waste (unused prefetched / prefilled PTEs):
+		//        spec_ptes_inserted, spec_ptes_hit, spec_ptes_evicted_unused
+		// =====================================================================
+		struct StlbPollutionTracker {
+			struct RefEntry {
+				bool valid = false;
+				uint64_t tag = 0;
+				uint32_t lru = 0;
+			};
+
+			uint32_t ref_num_sets = 0;
+			uint32_t ref_num_ways = 0;
+			uint32_t ref_set_mask = 0;
+			std::vector<std::vector<RefEntry>> ref_sets;
+
+			std::unordered_set<uint64_t> displaced_by_spec_vpns;
+
+			// Normal (demand-side / zero-reuse) pollution tracking state
+			uint64_t next_demand_id = 1;
+			std::unordered_map<uint64_t, std::vector<uint64_t>> live_victims_by_demand_id;
+			std::unordered_map<uint64_t, uint64_t>              live_evictor_by_victim;
+			std::unordered_map<uint64_t, uint32_t>              live_victim_misses_by_id;
+			std::unordered_set<uint64_t>                        displaced_by_dead_vpns;
+
+			// Pillar 3: Counterfactual pollution vs equal-PTE-capacity demand-only LRU STLB
+			uint64_t demand_accesses = 0;
+			uint64_t eval_hits = 0;
+			uint64_t eval_misses = 0;
+			uint64_t baseline_hits = 0;
+			uint64_t baseline_misses = 0;
+			uint64_t induced_pollution_misses = 0;
+			uint64_t saved_misses = 0;
+
+			// Pillar 1: Direct speculative displacement filter
+			uint64_t direct_spec_displacements = 0;
+			uint64_t direct_pollution_misses = 0;
+
+			// Pillar 2: Speculative PTE waste
+			uint64_t spec_ptes_inserted = 0;
+			uint64_t spec_ptes_hit = 0;
+			uint64_t spec_ptes_evicted_unused = 0;
+
+			// Pillar 4: Normal (dead-on-arrival demand) pollution — works on baseline & all designs
+			uint64_t demand_ptes_evicted = 0;
+			uint64_t dead_demand_evictions = 0;
+			uint64_t dead_entry_displacements = 0;
+			uint64_t dead_entry_pollution_misses = 0;
+
+			void init(uint32_t sets, uint32_t ways);
+			void reset_stats();
+			void on_demand_access(uint64_t vpn_key, bool eval_hit);
+			void on_demand_fill(uint64_t vpn_key);
+			void on_invalidate(uint64_t vpn_key);
+			void record_direct_spec_displacement(uint64_t victim_vpn_key);
+			void clear_displaced(uint64_t vpn_key);
+			void record_spec_pte_inserted(uint64_t n = 1);
+			void record_spec_pte_hit(uint64_t n = 1);
+			void record_spec_pte_evicted_unused(uint64_t n = 1);
+			uint64_t on_demand_pte_installed(const std::vector<uint64_t> &evicted_victim_vpns);
+			void on_demand_pte_reused(uint64_t demand_id);
+			void on_demand_pte_evicted(uint64_t demand_id, bool was_reused);
+			void on_demand_pte_invalidated(uint64_t demand_id);
+			void sync_from_decoupled(const safar::DecoupledSTLBStats &ds);
+
+		private:
+			inline uint32_t ref_set_index(uint64_t key) const {
+				return static_cast<uint32_t>(key & ref_set_mask);
+			}
+			bool ref_lookup_and_touch(uint64_t key);
+			void ref_insert(uint64_t key);
+		};
+		StlbPollutionTracker stlb_pollution;
+		void init_stlb_pollution();
 
 		// SAFAR Decoupled Variable-Width Sectored STLB (active when stlb_block_mode == STLB_BLOCK_DECOUPLED).
 		safar::DecoupledSTLB decoupled_stlb;
@@ -475,6 +570,7 @@ class CACHE : public MEMORY {
 					for (uint32_t k = 0; k < NUM_SHADOW_STLB_CONFIGS; ++k) {
 						shadow_stlb_multi[k].init(NUM_SET, NUM_WAY, pte_sizes[k]);
 					}
+					stlb_pollution.init(NUM_SET, NUM_WAY);
 				}
 
 				// fctb initialization loop

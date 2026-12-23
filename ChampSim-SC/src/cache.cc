@@ -962,6 +962,18 @@ void CACHE::handle_fill()
 							stlb_block_hits++;
 							RQ.entry[index].data = resp.ppn;
 						}
+						if (stlb_block_mode == STLB_BLOCK_ANALYSIS && !knob_stlb_oracle) {
+							if (block[set][way].stlb_poll_spec) {
+								stlb_pollution.record_spec_pte_hit();
+								block[set][way].stlb_poll_spec = 0;
+							}
+							if (block[set][way].stlb_poll_demand_id != 0 && !block[set][way].stlb_poll_demand_reused) {
+								block[set][way].stlb_poll_demand_reused = 1;
+								stlb_pollution.on_demand_pte_reused(block[set][way].stlb_poll_demand_id);
+							}
+						}
+						stlb_pollution.on_demand_access(RQ.entry[index].address, /*eval_hit=*/true);
+
 						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && stlb_block_mode != STLB_BLOCK_DECOUPLED && !knob_stlb_oracle)
 							RQ.entry[index].data = block[set][way].data;
 
@@ -1299,6 +1311,9 @@ void CACHE::handle_fill()
 							const safar::LookupResponse resp = decoupled_stlb.lookup(miss_vpn, miss_asid, current_core_cycle[read_cpu]);
 							assert(resp.result != safar::LookupResult::PTE_HIT);
 							stlb_block_misses++;
+						}
+						if (cache_type == IS_STLB) {
+							stlb_pollution.on_demand_access(RQ.entry[index].address, /*eval_hit=*/false);
 						}
 
 						// remove this entry from RQ
@@ -1721,6 +1736,299 @@ void CACHE::handle_fill()
 
 	constexpr uint32_t CACHE::SHADOW_STLB_PTE_SIZES[3];
 
+	// =========================================================================
+	// Unified Cross-Design STLB Pollution Tracker
+	// =========================================================================
+
+	void CACHE::StlbPollutionTracker::init(uint32_t sets, uint32_t ways)
+	{
+		ref_num_sets = sets ? sets : 1u;
+		ref_num_ways = ways ? ways : 1u;
+		ref_set_mask = (1u << lg2(ref_num_sets)) - 1u;
+		ref_sets.assign(ref_num_sets, std::vector<RefEntry>(ref_num_ways));
+		for (uint32_t s = 0; s < ref_num_sets; ++s) {
+			for (uint32_t w = 0; w < ref_num_ways; ++w) {
+				ref_sets[s][w].valid = false;
+				ref_sets[s][w].tag = 0;
+				ref_sets[s][w].lru = w;
+			}
+		}
+		reset_stats();
+	}
+
+	void CACHE::StlbPollutionTracker::reset_stats()
+	{
+		// Reset ROI counters and displacement filters while preserving warm
+		// entries in the equal-capacity demand-only reference STLB.
+		displaced_by_spec_vpns.clear();
+		next_demand_id = 1;
+		live_victims_by_demand_id.clear();
+		live_evictor_by_victim.clear();
+		live_victim_misses_by_id.clear();
+		displaced_by_dead_vpns.clear();
+		demand_accesses = 0;
+		eval_hits = 0;
+		eval_misses = 0;
+		baseline_hits = 0;
+		baseline_misses = 0;
+		induced_pollution_misses = 0;
+		saved_misses = 0;
+		direct_spec_displacements = 0;
+		direct_pollution_misses = 0;
+		spec_ptes_inserted = 0;
+		spec_ptes_hit = 0;
+		spec_ptes_evicted_unused = 0;
+		demand_ptes_evicted = 0;
+		dead_demand_evictions = 0;
+		dead_entry_displacements = 0;
+		dead_entry_pollution_misses = 0;
+	}
+
+	bool CACHE::StlbPollutionTracker::ref_lookup_and_touch(uint64_t key)
+	{
+		if (ref_sets.empty()) return false;
+		const uint32_t s = ref_set_index(key);
+		auto &ways = ref_sets[s];
+		for (uint32_t w = 0; w < ref_num_ways; ++w) {
+			if (ways[w].valid && ways[w].tag == key) {
+				const uint32_t old_lru = ways[w].lru;
+				for (uint32_t o = 0; o < ref_num_ways; ++o) {
+					if (ways[o].lru < old_lru) ways[o].lru++;
+				}
+				ways[w].lru = 0;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void CACHE::StlbPollutionTracker::ref_insert(uint64_t key)
+	{
+		if (ref_sets.empty()) return;
+		const uint32_t s = ref_set_index(key);
+		auto &ways = ref_sets[s];
+
+		// If already resident, just promote to MRU without evicting another entry.
+		uint32_t target_way = ref_num_ways;
+		uint32_t invalid_way = ref_num_ways;
+		uint32_t lru_way = 0;
+		for (uint32_t w = 0; w < ref_num_ways; ++w) {
+			if (ways[w].valid && ways[w].tag == key) {
+				target_way = w;
+				break;
+			}
+			if (!ways[w].valid && invalid_way == ref_num_ways) {
+				invalid_way = w;
+			}
+			if (ways[w].lru == ref_num_ways - 1u) {
+				lru_way = w;
+			}
+		}
+		if (target_way == ref_num_ways) {
+			target_way = (invalid_way != ref_num_ways) ? invalid_way : lru_way;
+		}
+
+		const uint32_t old_lru = ways[target_way].lru;
+		for (uint32_t o = 0; o < ref_num_ways; ++o) {
+			if (ways[o].lru < old_lru) ways[o].lru++;
+		}
+		ways[target_way].valid = true;
+		ways[target_way].tag = key;
+		ways[target_way].lru = 0;
+	}
+
+	void CACHE::StlbPollutionTracker::on_demand_access(uint64_t vpn_key, bool eval_hit)
+	{
+		demand_accesses++;
+		const bool base_hit = ref_lookup_and_touch(vpn_key);
+		if (base_hit) baseline_hits++;
+		else          baseline_misses++;
+
+		if (eval_hit) {
+			eval_hits++;
+			displaced_by_spec_vpns.erase(vpn_key);
+			displaced_by_dead_vpns.erase(vpn_key);
+			live_evictor_by_victim.erase(vpn_key);
+			if (!base_hit) {
+				// Evaluated STLB saved a miss that demand-only baseline would have suffered;
+				// install into reference STLB so subsequent hits are not double-counted.
+				saved_misses++;
+				ref_insert(vpn_key);
+			}
+		} else {
+			eval_misses++;
+			if (displaced_by_spec_vpns.erase(vpn_key) > 0u) {
+				direct_pollution_misses++;
+			}
+			if (displaced_by_dead_vpns.erase(vpn_key) > 0u) {
+				dead_entry_pollution_misses++;
+			} else {
+				auto it = live_evictor_by_victim.find(vpn_key);
+				if (it != live_evictor_by_victim.end()) {
+					live_victim_misses_by_id[it->second]++;
+					live_evictor_by_victim.erase(it);
+				}
+			}
+			if (base_hit) {
+				// Evaluated STLB missed while equal-capacity demand-only LRU STLB hit.
+				induced_pollution_misses++;
+			}
+		}
+	}
+
+	void CACHE::StlbPollutionTracker::on_demand_fill(uint64_t vpn_key)
+	{
+		displaced_by_spec_vpns.erase(vpn_key);
+		displaced_by_dead_vpns.erase(vpn_key);
+		live_evictor_by_victim.erase(vpn_key);
+		ref_insert(vpn_key);
+	}
+
+	void CACHE::StlbPollutionTracker::on_invalidate(uint64_t vpn_key)
+	{
+		if (ref_sets.empty()) return;
+		const uint32_t s = ref_set_index(vpn_key);
+		auto &ways = ref_sets[s];
+		for (uint32_t w = 0; w < ref_num_ways; ++w) {
+			if (ways[w].valid && ways[w].tag == vpn_key) {
+				ways[w].valid = false;
+				break;
+			}
+		}
+	}
+
+	void CACHE::StlbPollutionTracker::record_direct_spec_displacement(uint64_t victim_vpn_key)
+	{
+		direct_spec_displacements++;
+		displaced_by_spec_vpns.insert(victim_vpn_key);
+	}
+
+	void CACHE::StlbPollutionTracker::clear_displaced(uint64_t vpn_key)
+	{
+		displaced_by_spec_vpns.erase(vpn_key);
+		displaced_by_dead_vpns.erase(vpn_key);
+		live_evictor_by_victim.erase(vpn_key);
+	}
+
+	uint64_t CACHE::StlbPollutionTracker::on_demand_pte_installed(const std::vector<uint64_t> &evicted_victim_vpns)
+	{
+		const uint64_t id = next_demand_id++;
+		if (!evicted_victim_vpns.empty()) {
+			std::vector<uint64_t> &vlist = live_victims_by_demand_id[id];
+			vlist.reserve(evicted_victim_vpns.size());
+			for (uint64_t vk : evicted_victim_vpns) {
+				displaced_by_dead_vpns.erase(vk);
+				live_evictor_by_victim[vk] = id;
+				vlist.push_back(vk);
+			}
+		}
+		return id;
+	}
+
+	void CACHE::StlbPollutionTracker::on_demand_pte_reused(uint64_t demand_id)
+	{
+		if (demand_id == 0) return;
+		auto vit = live_victims_by_demand_id.find(demand_id);
+		if (vit != live_victims_by_demand_id.end()) {
+			for (uint64_t vk : vit->second) {
+				auto eit = live_evictor_by_victim.find(vk);
+				if (eit != live_evictor_by_victim.end() && eit->second == demand_id) {
+					live_evictor_by_victim.erase(eit);
+				}
+			}
+			live_victims_by_demand_id.erase(vit);
+		}
+		live_victim_misses_by_id.erase(demand_id);
+	}
+
+	void CACHE::StlbPollutionTracker::on_demand_pte_invalidated(uint64_t demand_id)
+	{
+		on_demand_pte_reused(demand_id);
+	}
+
+	void CACHE::StlbPollutionTracker::on_demand_pte_evicted(uint64_t demand_id, bool was_reused)
+	{
+		if (demand_id == 0) return;
+		demand_ptes_evicted++;
+		if (was_reused) {
+			on_demand_pte_reused(demand_id);
+			return;
+		}
+		dead_demand_evictions++;
+
+		auto mit = live_victim_misses_by_id.find(demand_id);
+		if (mit != live_victim_misses_by_id.end()) {
+			dead_entry_displacements    += mit->second;
+			dead_entry_pollution_misses += mit->second;
+			live_victim_misses_by_id.erase(mit);
+		}
+
+		auto vit = live_victims_by_demand_id.find(demand_id);
+		if (vit != live_victims_by_demand_id.end()) {
+			for (uint64_t vk : vit->second) {
+				auto eit = live_evictor_by_victim.find(vk);
+				if (eit != live_evictor_by_victim.end() && eit->second == demand_id) {
+					live_evictor_by_victim.erase(eit);
+					displaced_by_dead_vpns.insert(vk);
+					dead_entry_displacements++;
+				}
+			}
+			live_victims_by_demand_id.erase(vit);
+		}
+	}
+
+	void CACHE::StlbPollutionTracker::record_spec_pte_inserted(uint64_t n)
+	{
+		spec_ptes_inserted += n;
+	}
+
+	void CACHE::StlbPollutionTracker::record_spec_pte_hit(uint64_t n)
+	{
+		spec_ptes_hit += n;
+	}
+
+	void CACHE::StlbPollutionTracker::record_spec_pte_evicted_unused(uint64_t n)
+	{
+		spec_ptes_evicted_unused += n;
+	}
+
+	void CACHE::StlbPollutionTracker::sync_from_decoupled(const safar::DecoupledSTLBStats &ds)
+	{
+		direct_spec_displacements   = ds.spec_displaced_ptes;
+		direct_pollution_misses     = ds.direct_pollution_misses;
+		spec_ptes_inserted          = ds.spec_ptes_inserted;
+		spec_ptes_hit               = ds.spec_ptes_hit;
+		spec_ptes_evicted_unused    = ds.spec_ptes_evicted_unused;
+		demand_ptes_evicted         = ds.demand_ptes_evicted;
+		dead_demand_evictions       = ds.dead_demand_evictions;
+		dead_entry_displacements    = ds.dead_entry_displacements;
+		dead_entry_pollution_misses = ds.dead_entry_pollution_misses;
+	}
+
+	void CACHE::init_stlb_pollution()
+	{
+		uint32_t ref_sets_cnt = NUM_SET;
+		uint32_t ref_ways_cnt = NUM_WAY;
+		if (stlb_block_mode == STLB_BLOCK_DETAIL || stlb_block_mode == STLB_BLOCK_SPARSITY) {
+			// Equal total PTE capacity at 1 PTE/entry (e.g. 64*4 = 256 sets x 6 ways = 1536 PTEs).
+			ref_sets_cnt = NUM_SET * STLB_PTES_PER_BLOCK;
+			ref_ways_cnt = NUM_WAY;
+		} else if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
+			const uint32_t total_ptes = decoupled_stlb.config().num_sets * decoupled_stlb.config().num_data_ways;
+			if (total_ptes == NUM_SET * NUM_WAY) {
+				ref_sets_cnt = NUM_SET;
+				ref_ways_cnt = NUM_WAY;
+			} else if (NUM_WAY > 0 && (total_ptes % NUM_WAY) == 0) {
+				ref_sets_cnt = total_ptes / NUM_WAY;
+				ref_ways_cnt = NUM_WAY;
+			} else {
+				ref_sets_cnt = decoupled_stlb.config().num_sets;
+				ref_ways_cnt = decoupled_stlb.config().num_data_ways;
+			}
+		}
+		stlb_pollution.init(ref_sets_cnt, ref_ways_cnt);
+	}
+
 	void CACHE::ShadowStlbBlock::init(uint32_t base_sets, uint32_t ways, uint32_t ptes)
 	{
 		ptes_per_block = ptes;
@@ -1742,6 +2050,7 @@ void CACHE::handle_fill()
 		evictions = 0;
 		prefilled_ptes_total = 0;
 		prefilled_ptes_hit = 0;
+		prefilled_ptes_evicted_unused = 0;
 		for (int i = 0; i < 8; ++i) footprint[i] = 0;
 		for (int i = 0; i < 9; ++i) {
 			valid_entries_on_eviction[i] = 0;
@@ -1755,6 +2064,7 @@ void CACHE::handle_fill()
 		for (uint32_t s = 0; s < num_sets; ++s) {
 			for (uint32_t w = 0; w < num_ways; ++w) {
 				sets[s][w].accessed_mask = 0;
+				sets[s][w].roi_prefilled_mask = 0;
 				sets[s][w].rereference_count = 0;
 				sets[s][w].non_compulsory_hit_where = 0;
 			}
@@ -1777,6 +2087,7 @@ void CACHE::handle_fill()
 							prefilled_ptes_hit++;
 							entry.prefilled_mask &= ~(1u << s);
 						}
+						entry.roi_prefilled_mask &= ~(1u << s);
 						entry.accessed_mask |= (1u << s);
 						entry.rereference_count++;
 						if (update_lru) {
@@ -1855,6 +2166,7 @@ void CACHE::handle_fill()
 								entry.accessed_mask |= (1u << s);
 							} else {
 								entry.prefilled_mask |= (1u << s);
+								entry.roi_prefilled_mask |= (1u << s);
 								prefilled_ptes_total++;
 							}
 							break;
@@ -1880,6 +2192,7 @@ void CACHE::handle_fill()
 		entry.valid_mask = 0;
 		entry.accessed_mask = 0;
 		entry.prefilled_mask = 0;
+		entry.roi_prefilled_mask = 0;
 		entry.rereference_count = 0;
 		entry.non_compulsory_hit_where = (is_non_compulsory && hit_where >= 2 && hit_where <= 4) ? hit_where : 0;
 
@@ -1897,6 +2210,7 @@ void CACHE::handle_fill()
 				entry.valid_mask |= (1u << sector_slot);
 				if (offset != req_offset) {
 					entry.prefilled_mask |= (1u << sector_slot);
+					entry.roi_prefilled_mask |= (1u << sector_slot);
 					prefilled_ptes_total++;
 				} else {
 					entry.accessed_mask |= (1u << sector_slot);
@@ -1925,6 +2239,7 @@ void CACHE::handle_fill()
 						entry.valid_mask    &= ~(1u << s);
 						entry.accessed_mask &= ~(1u << s);
 						entry.prefilled_mask &= ~(1u << s);
+						entry.roi_prefilled_mask &= ~(1u << s);
 					}
 				}
 				if (!entry.valid_mask) {
@@ -1934,8 +2249,13 @@ void CACHE::handle_fill()
 		}
 	}
 
-	void CACHE::ShadowStlbBlock::evict(ShadowStlbEntry &entry)
+	void CACHE::ShadowStlbBlock::evict(ShadowStlbEntry &entry, bool is_flush)
 	{
+		if (!is_flush && entry.roi_prefilled_mask) {
+			prefilled_ptes_evicted_unused += footprint_size(entry.roi_prefilled_mask);
+		}
+		entry.roi_prefilled_mask = 0;
+
 		uint8_t mask = entry.accessed_mask;
 		if (!mask) {
 			entry.non_compulsory_hit_where = 0;
@@ -1972,7 +2292,7 @@ void CACHE::handle_fill()
 		for (uint32_t s = 0; s < num_sets; ++s) {
 			for (uint32_t w = 0; w < num_ways; ++w) {
 				if (sets[s][w].valid_mask) {
-					evict(sets[s][w]);
+					evict(sets[s][w], /*is_flush=*/true);
 				}
 			}
 		}
@@ -1993,6 +2313,14 @@ void CACHE::handle_fill()
 							if (entry.prefilled_mask & (1u << s)) {
 								stlb_sparsity_prefilled_ptes_hit++;
 								entry.prefilled_mask &= ~(1u << s);
+							}
+							if (entry.pollution_spec_mask & (1u << s)) {
+								stlb_pollution.record_spec_pte_hit();
+								entry.pollution_spec_mask &= ~(1u << s);
+							}
+							if (entry.demand_id[s] != 0 && !(entry.demand_reused_mask & (1u << s))) {
+								entry.demand_reused_mask |= (1u << s);
+								stlb_pollution.on_demand_pte_reused(entry.demand_id[s]);
 							}
 							entry.accessed_mask |= 1u << s;
 							entry.rereference_count++;
@@ -2023,6 +2351,16 @@ void CACHE::handle_fill()
 								else
 									stlb_prefilled_ptes_hit++;
 								entry.prefilled_mask &= ~(1u << s);
+							}
+							if (entry.pollution_spec_mask & (1u << s)) {
+								if (stlb_block_mode == STLB_BLOCK_DETAIL)
+									stlb_pollution.record_spec_pte_hit();
+								entry.pollution_spec_mask &= ~(1u << s);
+							}
+							if (stlb_block_mode == STLB_BLOCK_DETAIL &&
+							    entry.demand_id[s] != 0 && !(entry.demand_reused_mask & (1u << s))) {
+								entry.demand_reused_mask |= (1u << s);
+								stlb_pollution.on_demand_pte_reused(entry.demand_id[s]);
 							}
 							entry.accessed_mask |= 1u << s;
 							entry.rereference_count++;
@@ -2107,10 +2445,26 @@ void CACHE::handle_fill()
 						stlb_sparsity_random_pte_evictions++;
 					}
 
+					std::vector<uint64_t> evicted_victims;
+					if (entry.valid_mask & (1u << target_slot)) {
+						const uint64_t v_vpn = ((entry.tag * STLB_PTES_PER_BLOCK) / 8ULL) * 8ULL + entry.entry_offset_in_block[target_slot];
+						if (v_vpn != vpn) evicted_victims.push_back(v_vpn);
+						if (entry.pollution_spec_mask & (1u << target_slot)) {
+							stlb_pollution.record_spec_pte_evicted_unused();
+						}
+						if (entry.demand_id[target_slot] != 0) {
+							stlb_pollution.on_demand_pte_evicted(entry.demand_id[target_slot],
+							                                     (entry.demand_reused_mask & (1u << target_slot)) != 0);
+						}
+					}
 					entry.pte[target_slot] = req_ppn;
 					entry.entry_offset_in_block[target_slot] = req_offset;
 					entry.valid_mask |= (1u << target_slot);
 					entry.accessed_mask |= (1u << target_slot);
+					entry.prefilled_mask &= ~(1u << target_slot);
+					entry.pollution_spec_mask &= ~(1u << target_slot);
+					entry.demand_reused_mask &= ~(1u << target_slot);
+					entry.demand_id[target_slot] = stlb_pollution.on_demand_pte_installed(evicted_victims);
 				}
 
 				// Update LRU for existing block
@@ -2138,7 +2492,15 @@ void CACHE::handle_fill()
 			}
 
 			STLB_BLOCK_ENTRY &entry = stlb_block[set][way];
+			std::vector<uint64_t> evicted_victims;
 			if (entry.valid_mask) {
+				const uint64_t vbase = ((entry.tag * STLB_PTES_PER_BLOCK) / 8ULL) * 8ULL;
+				for (uint32_t s = 0; s < STLB_PTES_PER_BLOCK; ++s) {
+					if (entry.valid_mask & (1u << s)) {
+						const uint64_t v_vpn = vbase + entry.entry_offset_in_block[s];
+						if (v_vpn != vpn) evicted_victims.push_back(v_vpn);
+					}
+				}
 				evict_stlb_block(entry);
 			}
 
@@ -2146,6 +2508,9 @@ void CACHE::handle_fill()
 			entry.valid_mask = 0;
 			entry.accessed_mask = 0;
 			entry.prefilled_mask = 0;
+			entry.pollution_spec_mask = 0;
+			entry.demand_reused_mask = 0;
+			for (int s = 0; s < STLB_PTES_PER_BLOCK; ++s) entry.demand_id[s] = 0;
 			entry.rereference_count = 0;
 			entry.non_compulsory_hit_where = (is_non_compulsory && hit_where >= 2 && hit_where <= 4) ? hit_where : 0;
 			entry.ip = ip;
@@ -2260,6 +2625,7 @@ void CACHE::handle_fill()
 				entry.pte[sector_slot] = page_ppns[req_offset];
 				entry.entry_offset_in_block[sector_slot] = req_offset;
 				entry.valid_mask |= 1u << sector_slot;
+				entry.demand_id[sector_slot] = stlb_pollution.on_demand_pte_installed(evicted_victims);
 				filled_offsets_mask |= 1u << req_offset;
 				sector_slot++;
 			}
@@ -2275,7 +2641,10 @@ void CACHE::handle_fill()
 					entry.entry_offset_in_block[sector_slot] = offset;
 					entry.valid_mask |= 1u << sector_slot;
 					entry.prefilled_mask |= 1u << sector_slot;
+					entry.pollution_spec_mask |= 1u << sector_slot;
 					stlb_sparsity_prefilled_ptes_total++;
+					stlb_pollution.record_spec_pte_inserted();
+					stlb_pollution.clear_displaced(leaf_ptblock_addr * 8 + offset);
 					filled_offsets_mask |= 1u << offset;
 					if ((req_offset / STLB_PTES_PER_BLOCK) != (offset / STLB_PTES_PER_BLOCK)) {
 						stlb_sparsity_cross_subblock_count++;
@@ -2291,7 +2660,10 @@ void CACHE::handle_fill()
 					entry.entry_offset_in_block[sector_slot] = offset;
 					entry.valid_mask |= 1u << sector_slot;
 					entry.prefilled_mask |= 1u << sector_slot;
+					entry.pollution_spec_mask |= 1u << sector_slot;
 					stlb_sparsity_prefilled_ptes_total++;
+					stlb_pollution.record_spec_pte_inserted();
+					stlb_pollution.clear_displaced(leaf_ptblock_addr * 8 + offset);
 					filled_offsets_mask |= 1u << offset;
 					if ((req_offset / STLB_PTES_PER_BLOCK) != (offset / STLB_PTES_PER_BLOCK)) {
 						stlb_sparsity_cross_subblock_count++;
@@ -2352,8 +2724,19 @@ void CACHE::handle_fill()
 
 		STLB_BLOCK_ENTRY &entry = stlb_block[set][way];
 		const bool replacing = entry.valid_mask && entry.tag != block_vpn;
-		if (replacing)
+		std::vector<uint64_t> detail_evicted_victims;
+		if (replacing) {
+			if (stlb_block_mode == STLB_BLOCK_DETAIL) {
+				const uint64_t vbase = ((entry.tag * STLB_PTES_PER_BLOCK) / 8ULL) * 8ULL;
+				for (uint32_t s = 0; s < STLB_PTES_PER_BLOCK; ++s) {
+					if (entry.valid_mask & (1u << s)) {
+						const uint64_t v_vpn = vbase + entry.entry_offset_in_block[s];
+						if (v_vpn != vpn) detail_evicted_victims.push_back(v_vpn);
+					}
+				}
+			}
 			evict_stlb_block(entry);
+		}
 		if (existing_way == -1) {
 			entry.non_compulsory_hit_where = (is_non_compulsory && hit_where >= 2 && hit_where <= 4) ? hit_where : 0;
 			entry.ip = ip;
@@ -2367,10 +2750,37 @@ void CACHE::handle_fill()
 		} else if (entry.non_compulsory_hit_where == 0 && is_non_compulsory && hit_where >= 2 && hit_where <= 4) {
 			entry.non_compulsory_hit_where = hit_where;
 		}
+		// When updating an existing partial sector in place (existing_way != -1),
+		// remember which offsets were already resident & speculative/demanded so we
+		// preserve per-slot tracking without double-counting.
+		uint8_t prev_valid_offsets = 0;
+		uint8_t prev_poll_spec_offsets = 0;
+		uint8_t prev_demand_reused_offsets = 0;
+		uint64_t prev_demand_id_by_offset[8] = {0};
+		if (existing_way != -1) {
+			for (uint32_t s = 0; s < STLB_PTES_PER_BLOCK; ++s) {
+				if (entry.valid_mask & (1u << s)) {
+					const uint8_t off = entry.entry_offset_in_block[s];
+					prev_valid_offsets |= (1u << off);
+					if (entry.pollution_spec_mask & (1u << s)) {
+						prev_poll_spec_offsets |= (1u << off);
+					}
+					if (off < 8) {
+						prev_demand_id_by_offset[off] = entry.demand_id[s];
+						if (entry.demand_reused_mask & (1u << s)) {
+							prev_demand_reused_offsets |= (1u << off);
+						}
+					}
+				}
+			}
+		}
 		entry.tag = block_vpn;
 		entry.valid_mask = 0;
 		entry.accessed_mask = 0;
 		entry.prefilled_mask = 0;
+		entry.pollution_spec_mask = 0;
+		entry.demand_reused_mask = 0;
+		for (int s = 0; s < STLB_PTES_PER_BLOCK; ++s) entry.demand_id[s] = 0;
 		entry.rereference_count = 0;
 
 		uint32_t sector_slot = 0;
@@ -2390,13 +2800,30 @@ void CACHE::handle_fill()
 				entry.valid_mask |= 1u << sector_slot;
 				if (offset != req_offset) {
 					entry.prefilled_mask |= 1u << sector_slot;
-					if (stlb_block_mode == STLB_BLOCK_ANALYSIS)
+					if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
 						shadow_stlb_prefilled_ptes_total++;
-					else
+					} else {
 						stlb_prefilled_ptes_total++;
+						if (existing_way == -1 || !(prev_valid_offsets & (1u << offset))) {
+							entry.pollution_spec_mask |= 1u << sector_slot;
+							stlb_pollution.record_spec_pte_inserted();
+							stlb_pollution.clear_displaced(block_vpn_addr * 8 + offset);
+						} else {
+							if (prev_poll_spec_offsets & (1u << offset)) {
+								entry.pollution_spec_mask |= 1u << sector_slot;
+							}
+							entry.demand_id[sector_slot] = prev_demand_id_by_offset[offset];
+							if (prev_demand_reused_offsets & (1u << offset)) {
+								entry.demand_reused_mask |= 1u << sector_slot;
+							}
+						}
+					}
 				}
 				if (offset == req_offset) {
 					entry.accessed_mask |= 1u << sector_slot;
+					if (stlb_block_mode == STLB_BLOCK_DETAIL) {
+						entry.demand_id[sector_slot] = stlb_pollution.on_demand_pte_installed(detail_evicted_victims);
+					}
 				}
 				sector_slot++;
 			}
@@ -2422,6 +2849,12 @@ void CACHE::handle_fill()
 							entry.valid_mask    &= ~(1u << s);
 							entry.accessed_mask  &= ~(1u << s);
 							entry.prefilled_mask &= ~(1u << s);
+							entry.pollution_spec_mask &= ~(1u << s);
+							entry.demand_reused_mask &= ~(1u << s);
+							if (entry.demand_id[s] != 0) {
+								stlb_pollution.on_demand_pte_invalidated(entry.demand_id[s]);
+								entry.demand_id[s] = 0;
+							}
 						}
 					}
 					if (!entry.valid_mask)
@@ -2448,6 +2881,12 @@ void CACHE::handle_fill()
 						entry.valid_mask    &= ~(1u << s);
 						entry.accessed_mask  &= ~(1u << s);
 						entry.prefilled_mask &= ~(1u << s);
+						entry.pollution_spec_mask &= ~(1u << s);
+						entry.demand_reused_mask &= ~(1u << s);
+						if (entry.demand_id[s] != 0) {
+							stlb_pollution.on_demand_pte_invalidated(entry.demand_id[s]);
+							entry.demand_id[s] = 0;
+						}
 					}
 				}
 				if (!entry.valid_mask)
@@ -2458,6 +2897,24 @@ void CACHE::handle_fill()
 
 	void CACHE::evict_stlb_block(STLB_BLOCK_ENTRY &entry)
 	{
+		// Record unused speculative & dead-demand PTEs evicted in active detail/sparsity STLB
+		// (excludes end-of-ROI flush and shadow-only analysis mode).
+		if (!in_flush_on_end &&
+		    (stlb_block_mode == STLB_BLOCK_DETAIL || stlb_block_mode == STLB_BLOCK_SPARSITY)) {
+			if (entry.pollution_spec_mask) {
+				stlb_pollution.record_spec_pte_evicted_unused(footprint_size(entry.pollution_spec_mask));
+			}
+			for (uint32_t s = 0; s < STLB_PTES_PER_BLOCK; ++s) {
+				if (entry.demand_id[s] != 0) {
+					stlb_pollution.on_demand_pte_evicted(entry.demand_id[s],
+					                                     (entry.demand_reused_mask & (1u << s)) != 0);
+				}
+			}
+		}
+		entry.pollution_spec_mask = 0;
+		entry.demand_reused_mask = 0;
+		for (int s = 0; s < STLB_PTES_PER_BLOCK; ++s) entry.demand_id[s] = 0;
+
 		// Record sector eviction in per-set reuse distance tracker
 		if (!in_flush_on_end) {
 			sector_tracker.record_sector_eviction(get_set(entry.tag), entry.tag);
@@ -2561,6 +3018,9 @@ void CACHE::handle_fill()
 	{
 		record_footprint_on_eviction(set, way);
 		if (cache_type == IS_STLB) {
+			if (packet->type != PREFETCH) {
+				stlb_pollution.on_demand_fill(packet->address);
+			}
 			if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
 				// Avoid resetting an existing shadow entry that already hit on this VPN
 				uint64_t ignored_ppn;
@@ -2631,6 +3091,35 @@ void CACHE::handle_fill()
 #endif
 		if (block[set][way].prefetch && (block[set][way].used == 0))
 			pf_useless++;
+
+		if (cache_type == IS_STLB) {
+			std::vector<uint64_t> evicted_victims;
+			if (block[set][way].valid) {
+				if (block[set][way].stlb_poll_spec) {
+					stlb_pollution.record_spec_pte_evicted_unused();
+				}
+				if (block[set][way].stlb_poll_demand_id != 0) {
+					stlb_pollution.on_demand_pte_evicted(block[set][way].stlb_poll_demand_id,
+					                                     block[set][way].stlb_poll_demand_reused != 0);
+				}
+				if (block[set][way].tag != packet->address) {
+					if (packet->type == PREFETCH) {
+						stlb_pollution.record_direct_spec_displacement(block[set][way].tag);
+					} else {
+						evicted_victims.push_back(block[set][way].tag);
+					}
+				}
+			}
+			block[set][way].stlb_poll_spec = (packet->type == PREFETCH) ? 1 : 0;
+			block[set][way].stlb_poll_demand_reused = 0;
+			if (packet->type == PREFETCH) {
+				block[set][way].stlb_poll_demand_id = 0;
+				stlb_pollution.record_spec_pte_inserted();
+				stlb_pollution.clear_displaced(packet->address);
+			} else {
+				block[set][way].stlb_poll_demand_id = stlb_pollution.on_demand_pte_installed(evicted_victims);
+			}
+		}
 
 		if (block[set][way].valid == 0)
 			block[set][way].valid = 1;
@@ -2795,6 +3284,7 @@ void CACHE::handle_fill()
 	int CACHE::invalidate_entry(uint64_t inval_addr, uint64_t full_addr)
 	{
 		if (cache_type == IS_STLB) {
+			stlb_pollution.on_invalidate(inval_addr);
 			if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 				const uint64_t inv_vpn = knob_cloudsuite
 				                             ? ((full_addr != 0) ? (full_addr >> LOG2_PAGE_SIZE) : (inval_addr >> 9))
@@ -2824,6 +3314,12 @@ void CACHE::handle_fill()
 			if (block[set][way].valid && (block[set][way].tag == inval_addr)) {
 				record_footprint_on_eviction(set, way);
 				block[set][way].valid = 0;
+				block[set][way].stlb_poll_spec = 0;
+				if (cache_type == IS_STLB && block[set][way].stlb_poll_demand_id != 0) {
+					stlb_pollution.on_demand_pte_invalidated(block[set][way].stlb_poll_demand_id);
+				}
+				block[set][way].stlb_poll_demand_id = 0;
+				block[set][way].stlb_poll_demand_reused = 0;
 
 				match_way = way;
 
@@ -3236,7 +3732,7 @@ void CACHE::handle_fill()
 			}
 
 			if(P2TLB){
-				if(IS_STLB){
+				if(cache_type == IS_STLB){
 					uint32_t set = get_set(pf_addr);
 					uint32_t way = get_way(pf_addr, set);
 
@@ -3244,11 +3740,29 @@ void CACHE::handle_fill()
 
 					update_replacement_state(cpu, set, way, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, WRITEBACK, 1);
 
+					if (block[set][way].valid) {
+						if (block[set][way].stlb_poll_spec) {
+							stlb_pollution.record_spec_pte_evicted_unused();
+						}
+						if (block[set][way].stlb_poll_demand_id != 0) {
+							stlb_pollution.on_demand_pte_evicted(block[set][way].stlb_poll_demand_id,
+							                                     block[set][way].stlb_poll_demand_reused != 0);
+						}
+						if (block[set][way].tag != pf_addr) {
+							stlb_pollution.record_direct_spec_displacement(block[set][way].tag);
+						}
+					}
+					stlb_pollution.record_spec_pte_inserted();
+					stlb_pollution.clear_displaced(pf_addr);
+
 					block[set][way].valid = 1;
 
 					block[set][way].dirty = 0;
 					block[set][way].prefetch = 1;
 					block[set][way].used = 0;
+					block[set][way].stlb_poll_spec = 1;
+					block[set][way].stlb_poll_demand_id = 0;
+					block[set][way].stlb_poll_demand_reused = 0;
 
 					block[set][way].tag = pf_addr;
 					block[set][way].address = pf_addr;

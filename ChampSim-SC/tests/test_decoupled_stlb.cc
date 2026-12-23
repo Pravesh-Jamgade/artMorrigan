@@ -675,6 +675,338 @@ void test_18_randomized_stress_with_invariants() {
     std::cout << "[PASS] test_18_randomized_stress_with_invariants (15 configs x 2000 ops)" << std::endl;
 }
 
+// =============================================================================
+// Test 19: Aux/PTE-level SRRIP (2-bit) insertion, hit promotion, & aging
+// =============================================================================
+void test_19_aux_rrip_behavior() {
+    DecoupledSTLBConfig cfg;
+    cfg.num_sets                = 4;
+    cfg.num_tag_ways            = 6;
+    cfg.num_data_ways           = 4; // Small data pool to exercise PTE SRRIP cleanly
+    cfg.sector_width            = 4;
+    cfg.initial_insertion_width = 2;
+    cfg.sector_replacement      = SectorReplacementPolicy::SECTOR_LRU;
+    cfg.pte_replacement         = PTEReplacementPolicy::RRIP;
+    cfg.rrip_bits               = 2; // RRPV in [0..3], demand insert = 2, spec = 3
+    cfg.spec_insert_policy      = SpeculativeInsertPolicy::BELOW_DEMAND;
+
+    DecoupledSTLB stlb(cfg);
+    MockPageTable pt;
+    const uint32_t s = 0;
+
+    // Install Sector 1 (offsets 0 demand -> rrpv=2, 1 spec -> rrpv=3) and
+    // Sector 2 (offsets 0 demand -> rrpv=2, 1 spec -> rrpv=3). Data ways [0..3] full.
+    pt.map_sector(stlb, 1, s, {0, 1}, 0x1000);
+    pt.map_sector(stlb, 2, s, {0, 1}, 0x2000);
+    stlb.fill(make_vpn(stlb, 1, s, 0), 0x1000, 0, RefillSource::L2, 1, pt.callback());
+    stlb.fill(make_vpn(stlb, 2, s, 0), 0x2000, 0, RefillSource::L2, 2, pt.callback());
+
+    const auto &st = stlb.get_set(s);
+    CHECK(st.aux[0].rrpv == 2); // Sector 1 demand
+    CHECK(st.aux[1].rrpv == 3); // Sector 1 speculative neighbor
+    CHECK(st.aux[2].rrpv == 2); // Sector 2 demand
+    CHECK(st.aux[3].rrpv == 3); // Sector 2 speculative neighbor
+
+    // Hit Sector 1 offset 1 (speculative neighbor) -> promotes RRPV from 3 to 0!
+    CHECK(stlb.lookup(make_vpn(stlb, 1, s, 1), 0, 3).result == LookupResult::PTE_HIT);
+    CHECK(st.aux[1].rrpv == 0);
+
+    // Insert Sector 3 (partial fill: only offset 0 mapped, needed=1):
+    //   Must evict aux[3] (RRPV=3, unhit speculative neighbor of Sector 2), NOT aux[0] or aux[1]!
+    pt.map_sector(stlb, 3, s, {0}, 0x3000);
+    stlb.fill(make_vpn(stlb, 3, s, 0), 0x3000, 0, RefillSource::LLC, 4, pt.callback());
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 2, s, 1)).result == LookupResult::SECTOR_HIT_PTE_MISS);
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 1, s, 0)).result == LookupResult::PTE_HIT);
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 1, s, 1)).result == LookupResult::PTE_HIT);
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 3, s, 0)).result == LookupResult::PTE_HIT);
+
+    // Now aux RRPVs are: aux[0]=2, aux[1]=0, aux[2]=2, aux[3]=2 (none at 3!).
+    // Insert Sector 4 (needed=1): SRRIP must age all valid aux by delta=1 -> (3, 1, 3, 3)
+    // and evict aux[0] (first way at 3), keeping aux[1] (now aged to 1) alive!
+    pt.map_sector(stlb, 4, s, {0}, 0x4000);
+    stlb.fill(make_vpn(stlb, 4, s, 0), 0x4000, 0, RefillSource::DRAM, 5, pt.callback());
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 1, s, 0)).result == LookupResult::SECTOR_HIT_PTE_MISS);
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 1, s, 1)).result == LookupResult::PTE_HIT);
+    CHECK(st.aux[1].rrpv == 1);
+    stlb.validate_set(s);
+    std::cout << "[PASS] test_19_aux_rrip_behavior" << std::endl;
+}
+
+// =============================================================================
+// Test 20: Tag/Sector-level SRRIP (2-bit) aging, hit preservation & storage bits
+// =============================================================================
+void test_20_tag_rrip_and_storage() {
+    DecoupledSTLBConfig cfg;
+    cfg.num_sets                = 128;
+    cfg.num_tag_ways            = 6;
+    cfg.num_data_ways           = 12;
+    cfg.sector_width            = 4;
+    cfg.initial_insertion_width = 2;
+    cfg.sector_replacement      = SectorReplacementPolicy::SECTOR_RRIP;
+    cfg.pte_replacement         = PTEReplacementPolicy::RRIP;
+    cfg.rrip_bits               = 2;
+
+    DecoupledSTLB stlb(cfg);
+
+    // Check analytical replacement metadata bits reflect 2-bit RRIP for both tag & aux
+    const HardwareStorageBreakdown hw = stlb.compute_hardware_storage();
+    CHECK(hw.tag_lru_bits_per_way == 2);
+    CHECK(hw.pte_lru_bits_per_way == 2);
+    CHECK(hw.replacement_meta_bits == 128ULL * (6ULL * 2ULL + 12ULL * 2ULL)); // 4,608 bits
+
+    MockPageTable pt;
+    const uint32_t s = 3;
+
+    // Install 6 single-PTE sectors (fills all 6 tag ways with rrpv=2, 6 free data ways remain)
+    for (uint64_t t = 0; t < 6; ++t) {
+        pt.map_sector(stlb, 50 + t, s, {0}, 0x5000 + t * 16);
+        stlb.fill(make_vpn(stlb, 50 + t, s, 0), 0x5000 + t * 16, 0, RefillSource::L2, 1 + t, pt.callback());
+        CHECK(stlb.get_set(s).tags[t].rrpv == 2);
+    }
+
+    // Hit sector 50 (tag way 0) -> promotes tag[0].rrpv from 2 to 0!
+    // Under LRU, tag[0] would remain oldest only if untouched, here tag[0] is hit -> rrpv=0,
+    // while tag[1..5] remain at rrpv=2.
+    CHECK(stlb.lookup(make_vpn(stlb, 50, s, 0), 0, 10).result == LookupResult::PTE_HIT);
+    CHECK(stlb.get_set(s).tags[0].rrpv == 0);
+
+    // Insert 7th sector (tag 56): Tag full (Case 5).
+    // SRRIP ages all tags by delta=1 -> tag[0]=1, tag[1..5]=3 -> evicts tag[1] (sector 51), preserving tag[0]!
+    pt.map_sector(stlb, 56, s, {0}, 0x5600);
+    const FillResult fr = stlb.fill(make_vpn(stlb, 56, s, 0), 0x5600, 0, RefillSource::LLC, 11, pt.callback());
+    CHECK(fr.sector_evictions == 1);
+    CHECK(fr.tag_way == 1);
+    CHECK(stlb.get_set(s).tags[0].rrpv == 1);
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 50, s, 0)).result == LookupResult::PTE_HIT);
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 51, s, 0)).result == LookupResult::SECTOR_MISS);
+    CHECK(stlb.probe_readonly(make_vpn(stlb, 56, s, 0)).result == LookupResult::PTE_HIT);
+    stlb.validate_set(s);
+    std::cout << "[PASS] test_20_tag_rrip_and_storage" << std::endl;
+}
+
+// =============================================================================
+// Test 21: All 4 (Tag, Aux) policy combinations: (LRU,LRU), (LRU,RRIP),
+//          (RRIP,LRU), (RRIP,RRIP) randomized invariant stress test
+// =============================================================================
+void test_21_all_four_policy_combinations() {
+    const std::vector<std::pair<SectorReplacementPolicy, PTEReplacementPolicy>> combos = {
+        {SectorReplacementPolicy::SECTOR_LRU,  PTEReplacementPolicy::LRU},
+        {SectorReplacementPolicy::SECTOR_LRU,  PTEReplacementPolicy::RRIP},
+        {SectorReplacementPolicy::SECTOR_RRIP, PTEReplacementPolicy::LRU},
+        {SectorReplacementPolicy::SECTOR_RRIP, PTEReplacementPolicy::RRIP},
+    };
+
+    for (size_t idx = 0; idx < combos.size(); ++idx) {
+        DecoupledSTLBConfig cfg;
+        cfg.num_sets                = 4;
+        cfg.num_tag_ways            = 4; // Tight tag ways so both tag and aux eviction paths fire heavily
+        cfg.num_data_ways           = 8;
+        cfg.sector_width            = 4;
+        cfg.initial_insertion_width = 2;
+        cfg.sector_replacement      = combos[idx].first;
+        cfg.pte_replacement         = combos[idx].second;
+        cfg.rrip_bits               = 2;
+        cfg.enable_debug_validation = true;
+
+        DecoupledSTLB stlb(cfg);
+        std::mt19937_64 rng(0x77190000ULL + idx);
+
+        std::unordered_map<uint64_t, uint64_t> pt;
+        for (uint64_t vpn = 0; vpn < 160; ++vpn) {
+            if ((rng() % 10) < 7) pt[vpn] = 0x200000ULL + vpn;
+        }
+
+        for (uint64_t step = 1; step <= 2500; ++step) {
+            const uint64_t vpn = rng() % 160;
+            if ((rng() % 40) == 0) {
+                stlb.invalidate_vpn(vpn, 0, step);
+                continue;
+            }
+            const LookupResponse r = stlb.lookup(vpn, 0, step);
+            if (r.result == LookupResult::PTE_HIT) {
+                CHECK(r.ppn == 0x200000ULL + vpn);
+            } else {
+                pt[vpn] = 0x200000ULL + vpn;
+                NeighborLookupFn cb = [&](uint64_t nv, uint64_t *out) -> bool {
+                    auto it = pt.find(nv);
+                    if (it == pt.end()) return false;
+                    *out = it->second;
+                    return true;
+                };
+                const FillResult fr = stlb.fill(vpn, pt[vpn], 0, RefillSource::L2, step, cb);
+                CHECK(fr.outcome != FillOutcome::ALLOCATION_FAILED);
+                CHECK(stlb.probe_readonly(vpn, 0).ppn == pt[vpn]);
+            }
+        }
+
+        // Confirm both eviction levels were exercised under tight (4 tag, 8 data) geometry
+        CHECK(stlb.stats().pte_level_evictions > 0);
+        CHECK(stlb.stats().sector_level_evictions > 0);
+        // Verify sector_level_eviction_width_histogram exact accounting identities
+        uint64_t hist_sectors = 0;
+        uint64_t hist_ptes = 0;
+        for (uint32_t w = 1; w <= cfg.sector_width; ++w) {
+            hist_sectors += stlb.stats().sector_level_eviction_width_histogram[w];
+            hist_ptes    += static_cast<uint64_t>(w) * stlb.stats().sector_level_eviction_width_histogram[w];
+        }
+        CHECK(hist_sectors == stlb.stats().sector_level_evictions);
+        CHECK(hist_ptes == stlb.stats().pte_evictions_due_to_sector_replacement);
+        verify_lookup_identities(stlb);
+        stlb.validate_all();
+    }
+    std::cout << "[PASS] test_21_all_four_policy_combinations ((LRU/RRIP) x (LRU/RRIP))" << std::endl;
+}
+
+// =============================================================================
+// Test 22: Deterministic TLB pollution & speculative waste tracking
+// =============================================================================
+void test_22_pollution_tracking() {
+    DecoupledSTLBConfig cfg;
+    cfg.num_sets                = 4;
+    cfg.num_tag_ways            = 6;
+    cfg.num_data_ways           = 4; // Small data pool to force Case 4 speculative displacements
+    cfg.sector_width            = 4;
+    cfg.initial_insertion_width = 2; // 1 demand + 1 speculative neighbor
+    cfg.spec_insert_policy      = SpeculativeInsertPolicy::DEMAND_MRU;
+    cfg.enable_debug_validation = true;
+
+    DecoupledSTLB stlb(cfg);
+    MockPageTable pt;
+    const uint32_t s = 1;
+
+    // 1) Insert sector 10 (offsets 0=demand, 1=spec) -> 2 slots used, 2 free.
+    pt.map_sector(stlb, 10, s, {0, 1}, 0x1000);
+    stlb.fill(make_vpn(stlb, 10, s, 0), 0x1000, 0, RefillSource::L2, 1, pt.callback());
+    CHECK(stlb.stats().spec_ptes_inserted == 1);
+    CHECK(stlb.stats().spec_ptes_hit == 0);
+    CHECK(stlb.stats().spec_displaced_ptes == 0);
+
+    // Hit the speculative neighbor (offset 1) -> becomes useful!
+    CHECK(stlb.lookup(make_vpn(stlb, 10, s, 1), 0, 2).result == LookupResult::PTE_HIT);
+    CHECK(stlb.stats().spec_ptes_hit == 1);
+    // Second hit to same PTE must NOT double-count spec_ptes_hit.
+    CHECK(stlb.lookup(make_vpn(stlb, 10, s, 1), 0, 3).result == LookupResult::PTE_HIT);
+    CHECK(stlb.stats().spec_ptes_hit == 1);
+
+    // 2) Insert sector 11 (offsets 0=demand, 1=spec) -> fills remaining 2 free slots (4/4 full).
+    pt.map_sector(stlb, 11, s, {0, 1}, 0x1100);
+    stlb.fill(make_vpn(stlb, 11, s, 0), 0x1100, 0, RefillSource::L2, 4, pt.callback());
+    CHECK(stlb.stats().spec_ptes_inserted == 2);
+    CHECK(stlb.stats().spec_displaced_ptes == 0);
+
+    // 3) Insert sector 12 (offsets 0=demand, 1=spec):
+    //    Case 4: free tag exists (3/6 used), free_aux == 0, needed == 2 -> deficit = 2.
+    //    demand_deficit = 1 (first eviction is for the demand PTE: sector 10 offset 0).
+    //    second eviction (k == 1 >= demand_deficit) is purely for the speculative neighbor!
+    //    Oldest remaining PTE is sector 10 offset 1 (was_demanded == true) -> displaced by spec!
+    pt.map_sector(stlb, 12, s, {0, 1}, 0x1200);
+    const FillResult fr12 = stlb.fill(make_vpn(stlb, 12, s, 0), 0x1200, 0, RefillSource::L2, 5, pt.callback());
+    CHECK(fr12.pte_evictions == 2);
+    CHECK(stlb.stats().spec_ptes_inserted == 3);
+    CHECK(stlb.stats().spec_displaced_ptes == 1);
+    CHECK(stlb.stats().spec_displaced_demanded_ptes == 1);
+    CHECK(stlb.stats().direct_pollution_misses == 0);
+
+    // 4) Now demand-lookup the displaced VPN (sector 10 offset 1) -> MISS + direct_pollution_misses == 1!
+    CHECK(stlb.lookup(make_vpn(stlb, 10, s, 1), 0, 6).result == LookupResult::SECTOR_MISS);
+    CHECK(stlb.stats().direct_pollution_misses == 1);
+    // Repeated lookup before fill must NOT double-count direct_pollution_misses.
+    CHECK(stlb.lookup(make_vpn(stlb, 10, s, 1), 0, 7).result == LookupResult::SECTOR_MISS);
+    CHECK(stlb.stats().direct_pollution_misses == 1);
+
+    // 5) Evict sector 11's unaccessed speculative neighbor (offset 1) by filling sector 13 (1 PTE only).
+    //    Sector 11 offset 1 has spec_seq < demand_seq of sector 11 offset 0, so it is the LRU victim.
+    pt.map_sector(stlb, 13, s, {0}, 0x1300);
+    const FillResult fr13 = stlb.fill(make_vpn(stlb, 13, s, 0), 0x1300, 0, RefillSource::L2, 8, pt.callback());
+    CHECK(fr13.pte_evictions == 1);
+    CHECK(stlb.stats().spec_ptes_evicted_unused == 1);
+    CHECK(stlb.stats().spec_ptes_hit + stlb.stats().spec_ptes_evicted_unused <= stlb.stats().spec_ptes_inserted);
+
+    // 6) Verify normal (dead-demand) pollution tracking in demand-only mode (init=1):
+    //    Case 2A (victim misses while dead evictor is still live) + Case 2B (victim misses after dead evictor dies)
+    //    + reused evictor (must NOT count as dead pollution).
+    {
+        DecoupledSTLBConfig dcfg;
+        dcfg.num_sets                = 4;
+        dcfg.num_tag_ways            = 6;
+        dcfg.num_data_ways           = 2; // Tiny 2-slot set to trigger deterministic demand evictions
+        dcfg.sector_width            = 2;
+        dcfg.initial_insertion_width = 1; // Pure demand-only (0 speculation)
+        dcfg.enable_debug_validation = true;
+
+        DecoupledSTLB dstlb(dcfg);
+        MockPageTable dpt;
+        const uint32_t ds = 2;
+
+        // Fill slots with A (tag 1) and B (tag 2)
+        dpt.map_sector(dstlb, 1, ds, {0}, 0x100);
+        dpt.map_sector(dstlb, 2, ds, {0}, 0x200);
+        dstlb.fill(make_vpn(dstlb, 1, ds, 0), 0x100, 0, RefillSource::L2, 1, dpt.callback());
+        dstlb.fill(make_vpn(dstlb, 2, ds, 0), 0x200, 0, RefillSource::L2, 2, dpt.callback());
+
+        // Hit A once so A is reused (not dead); B remains untouched (0 hits -> dead when evicted)
+        CHECK(dstlb.lookup(make_vpn(dstlb, 1, ds, 0), 0, 3).result == LookupResult::PTE_HIT);
+
+        // Install C (tag 3): evicts LRU=B (which had 0 hits -> dead_demand_evictions == 1, demand_ptes_evicted == 1)
+        dpt.map_sector(dstlb, 3, ds, {0}, 0x300);
+        dstlb.fill(make_vpn(dstlb, 3, ds, 0), 0x300, 0, RefillSource::L2, 4, dpt.callback());
+        CHECK(dstlb.stats().demand_ptes_evicted == 1);
+        CHECK(dstlb.stats().dead_demand_evictions == 1);
+        CHECK(dstlb.stats().dead_entry_pollution_misses == 0);
+
+        // Case 2A: B misses while C is still live & untouched!
+        CHECK(dstlb.lookup(make_vpn(dstlb, 2, ds, 0), 0, 5).result == LookupResult::SECTOR_MISS);
+        // Not credited yet because C could still be hit before eviction!
+        CHECK(dstlb.stats().dead_entry_pollution_misses == 0);
+
+        // Install D (tag 4): evicts LRU=A (which WAS reused -> dead_demand_evictions stays 1)
+        dpt.map_sector(dstlb, 4, ds, {0}, 0x400);
+        dstlb.fill(make_vpn(dstlb, 4, ds, 0), 0x400, 0, RefillSource::L2, 6, dpt.callback());
+        CHECK(dstlb.stats().demand_ptes_evicted == 2);
+        CHECK(dstlb.stats().dead_demand_evictions == 1);
+
+        // Install E (tag 5): evicts LRU=C (which had 0 hits -> confirmed DEAD! Credits B's Case 2A miss!)
+        dpt.map_sector(dstlb, 5, ds, {0}, 0x500);
+        dstlb.fill(make_vpn(dstlb, 5, ds, 0), 0x500, 0, RefillSource::L2, 7, dpt.callback());
+        CHECK(dstlb.stats().demand_ptes_evicted == 3);
+        CHECK(dstlb.stats().dead_demand_evictions == 2);
+        CHECK(dstlb.stats().dead_entry_displacements == 1);
+        CHECK(dstlb.stats().dead_entry_pollution_misses == 1);
+
+        // Install F (tag 6): evicts LRU=D (0 hits -> dead! D had evicted A -> Case 2B promotes A to displaced_by_dead_)
+        dpt.map_sector(dstlb, 6, ds, {0}, 0x600);
+        dstlb.fill(make_vpn(dstlb, 6, ds, 0), 0x600, 0, RefillSource::L2, 8, dpt.callback());
+        CHECK(dstlb.stats().dead_demand_evictions == 3);
+        CHECK(dstlb.stats().dead_entry_displacements == 2);
+        CHECK(dstlb.stats().dead_entry_pollution_misses == 1);
+
+        // Case 2B: A misses AFTER D died with 0 hits -> credits dead_entry_pollution_misses == 2!
+        CHECK(dstlb.lookup(make_vpn(dstlb, 1, ds, 0), 0, 9).result == LookupResult::SECTOR_MISS);
+        CHECK(dstlb.stats().dead_entry_pollution_misses == 2);
+        CHECK(dstlb.stats().spec_displaced_ptes == 0);
+        CHECK(dstlb.stats().direct_pollution_misses == 0);
+        dstlb.validate_all();
+    }
+
+    // 7) Verify reset_stats() clears ROI counters and warm spec_inserted/demand_id markers cleanly.
+    stlb.reset_stats(100);
+    CHECK(stlb.stats().spec_ptes_inserted == 0);
+    CHECK(stlb.stats().spec_ptes_hit == 0);
+    CHECK(stlb.stats().spec_ptes_evicted_unused == 0);
+    CHECK(stlb.stats().spec_displaced_ptes == 0);
+    CHECK(stlb.stats().direct_pollution_misses == 0);
+    CHECK(stlb.stats().demand_ptes_evicted == 0);
+    CHECK(stlb.stats().dead_demand_evictions == 0);
+    CHECK(stlb.stats().dead_entry_displacements == 0);
+    CHECK(stlb.stats().dead_entry_pollution_misses == 0);
+    // Hitting warm sector 12 offset 1 after reset_stats() must NOT inflate ROI spec_ptes_hit.
+    CHECK(stlb.lookup(make_vpn(stlb, 12, s, 1), 0, 101).result == LookupResult::PTE_HIT);
+    CHECK(stlb.stats().spec_ptes_hit == 0);
+
+    stlb.validate_all();
+    std::cout << "[PASS] test_22_pollution_tracking" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -694,6 +1026,10 @@ int main() {
     test_16_sector_offset_boundaries();
     test_17_asid_separation_and_invalidation();
     test_18_randomized_stress_with_invariants();
-    std::cout << "=== ALL 18 MANDATORY UNIT TESTS PASSED ===" << std::endl;
+    test_19_aux_rrip_behavior();
+    test_20_tag_rrip_and_storage();
+    test_21_all_four_policy_combinations();
+    test_22_pollution_tracking();
+    std::cout << "=== ALL 22 UNIT TESTS PASSED ===" << std::endl;
     return 0;
 }

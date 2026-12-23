@@ -83,7 +83,8 @@ inline double safe_div(double num, double den) {
 
 const char *to_string(PTEReplacementPolicy policy) {
     switch (policy) {
-        case PTEReplacementPolicy::LRU: return "LRU";
+        case PTEReplacementPolicy::LRU:  return "LRU";
+        case PTEReplacementPolicy::RRIP: return "RRIP";
     }
     return "UNKNOWN";
 }
@@ -95,6 +96,7 @@ const char *to_string(SectorReplacementPolicy policy) {
         case SectorReplacementPolicy::YOUNGEST_PTE:      return "YOUNGEST_PTE";
         case SectorReplacementPolicy::AVERAGE_PTE_AGE:   return "AVERAGE_PTE_AGE";
         case SectorReplacementPolicy::MINIMUM_OCCUPANCY: return "MINIMUM_OCCUPANCY";
+        case SectorReplacementPolicy::SECTOR_RRIP:       return "SECTOR_RRIP";
     }
     return "UNKNOWN";
 }
@@ -131,13 +133,21 @@ bool parse_pte_replacement(const std::string &s, PTEReplacementPolicy &out) {
         out = PTEReplacementPolicy::LRU;
         return true;
     }
+    if (low == "rrip" || low == "srrip" || low == "pte_rrip" || low == "aux_rrip") {
+        out = PTEReplacementPolicy::RRIP;
+        return true;
+    }
     return false;
 }
 
 bool parse_sector_replacement(const std::string &s, SectorReplacementPolicy &out) {
     const std::string low = to_lower_copy(s);
-    if (low == "lru" || low == "sector_lru") {
+    if (low == "lru" || low == "sector_lru" || low == "tag_lru") {
         out = SectorReplacementPolicy::SECTOR_LRU;
+        return true;
+    }
+    if (low == "rrip" || low == "srrip" || low == "sector_rrip" || low == "tag_rrip") {
+        out = SectorReplacementPolicy::SECTOR_RRIP;
         return true;
     }
     if (low == "oldest_pte") {
@@ -215,6 +225,8 @@ bool DecoupledSTLBConfig::validate(std::string *err_msg) const {
         return fail("min_initial_width cannot exceed max_initial_width");
     if (pte_payload_bytes == 0u)
         return fail("pte_payload_bytes must be >= 1");
+    if (rrip_bits == 0u || rrip_bits > 7u)
+        return fail("rrip_bits must be in [1, 7]");
 
     const uint32_t offset_b = exact_log2(sector_width);
     const uint32_t set_b = exact_log2(num_sets);
@@ -248,6 +260,7 @@ void DecoupledSTLBStats::reset(uint32_t sector_width, uint32_t num_tag_ways, uin
     sector_level_evictions = 0;
     pte_evictions_due_to_sector_replacement = 0;
     sector_invalidations_due_to_last_pte_eviction = 0;
+    sector_level_eviction_width_histogram.assign(sector_width + 1u, 0ULL);
 
     tag_pressure_events = 0;
     data_pressure_events = 0;
@@ -262,7 +275,6 @@ void DecoupledSTLBStats::reset(uint32_t sector_width, uint32_t num_tag_ways, uin
     sampled_total_tag_slots_sum = 0;
     sampled_total_data_slots_sum = 0;
     resident_sector_occupancy_histogram.assign(sector_width + 1u, 0ULL);
-    evicted_sector_occupancy_histogram.assign(sector_width + 1u, 0ULL);
 
     free_pte_slots_at_tag_pressure_events = 0;
     free_pte_slots_at_tag_pressure_sum = 0;
@@ -285,6 +297,18 @@ void DecoupledSTLBStats::reset(uint32_t sector_width, uint32_t num_tag_ways, uin
     for (auto &rs : refill_source_stats) {
         rs = RefillSourceStats{};
     }
+
+    spec_ptes_inserted = 0;
+    spec_ptes_hit = 0;
+    spec_ptes_evicted_unused = 0;
+    spec_displaced_ptes = 0;
+    spec_displaced_demanded_ptes = 0;
+    direct_pollution_misses = 0;
+
+    demand_ptes_evicted = 0;
+    dead_demand_evictions = 0;
+    dead_entry_displacements = 0;
+    dead_entry_pollution_misses = 0;
 }
 
 // =============================================================================
@@ -311,6 +335,8 @@ void DecoupledSTLB::init(const DecoupledSTLBConfig &cfg) {
     set_bits_ = exact_log2(cfg_.num_sets);
     offset_mask_ = static_cast<uint64_t>(cfg_.sector_width) - 1ULL;
     set_mask_ = static_cast<uint64_t>(cfg_.num_sets) - 1ULL;
+    rrpv_max_ = static_cast<uint8_t>((1u << cfg_.rrip_bits) - 1u);
+    rrpv_insert_long_ = (rrpv_max_ > 0u) ? static_cast<uint8_t>(rrpv_max_ - 1u) : 0u;
 
     // Allocate all sets with independent Tag, Auxiliary, and Data arrays.
     sets_.resize(cfg_.num_sets);
@@ -323,14 +349,26 @@ void DecoupledSTLB::init(const DecoupledSTLBConfig &cfg) {
     // Start monotonic sequence counter high enough that speculative LRU_PRIORITY
     // timestamps can safely subtract without hitting 0.
     access_seq_ = 1ULL << 20;
+    displaced_by_spec_.clear();
+    next_demand_id_ = 1;
+    live_victims_by_demand_id_.clear();
+    live_evictor_by_victim_.clear();
+    live_victim_misses_by_id_.clear();
+    displaced_by_dead_.clear();
     stats_.reset(cfg_.sector_width, cfg_.num_tag_ways, cfg_.num_data_ways);
 }
 
 void DecoupledSTLB::reset_stats(uint64_t current_cycle) {
     stats_.reset(cfg_.sector_width, cfg_.num_tag_ways, cfg_.num_data_ways);
+    displaced_by_spec_.clear();
+    next_demand_id_ = 1;
+    live_victims_by_demand_id_.clear();
+    live_evictor_by_victim_.clear();
+    live_victim_misses_by_id_.clear();
+    displaced_by_dead_.clear();
 
     // Keep warm directory contents intact, but reset instrumentation-only
-    // per-sector counters so ROI measurements exclude warmup activity.
+    // per-sector and pollution markers so ROI measurements exclude warmup activity.
     for (size_t s = 0; s < sets_.size(); ++s) {
         for (size_t t = 0; t < cfg_.num_tag_ways; ++t) {
             SectorTagEntry &tag = sets_[s].tags[t];
@@ -341,6 +379,11 @@ void DecoupledSTLB::reset_stats(uint64_t current_cycle) {
                 tag.stats_meta.initial_width = occ;
                 tag.stats_meta.max_resident_width = occ;
             }
+        }
+        for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
+            sets_[s].data[d].spec_inserted = false;
+            sets_[s].data[d].demand_id     = 0;
+            sets_[s].data[d].demand_reused = false;
         }
     }
 }
@@ -369,6 +412,7 @@ void DecoupledSTLB::flush_all(uint64_t current_cycle) {
                 const OwnershipBitmap bmp = sets_[s].tags[t].ownership_bitmap;
                 for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
                     if (bmp.test(d)) {
+                        mark_demand_reused(sets_[s].data[d].demand_id);
                         sets_[s].aux[d].clear();
                         sets_[s].data[d].clear();
                     }
@@ -525,14 +569,28 @@ LookupResponse DecoupledSTLB::lookup(uint64_t vpn, uint16_t asid, uint64_t /*cur
             stats_.stlb_pte_hits++;
             stats_.stlb_sector_hits++;
 
-            // Update BOTH PTE-level and Sector-level replacement state using
-            // monotonic sequence numbers for unambiguous intra-cycle ordering.
+            // Update BOTH PTE-level and Sector-level replacement state:
+            //   - LRU: promote monotonic access sequence numbers.
+            //   - SRRIP (Hit Priority): promote RRPV to 0 (near-immediate re-reference).
             const uint64_t seq = ++access_seq_;
             sets_[resp.set_index].aux[resp.data_way].last_access = seq;
+            sets_[resp.set_index].aux[resp.data_way].rrpv        = 0u;
             sets_[resp.set_index].tags[resp.tag_way].last_access = seq;
+            sets_[resp.set_index].tags[resp.tag_way].rrpv        = 0u;
 
-            // Update instrumentation-only demand footprint & re-reference counters.
-            sets_[resp.set_index].data[resp.data_way].was_demanded = true;
+            // Update instrumentation-only demand footprint, speculative-hit, & re-reference counters.
+            PTEDataEntry &hit_data = sets_[resp.set_index].data[resp.data_way];
+            if (hit_data.spec_inserted && !hit_data.was_demanded) {
+                stats_.spec_ptes_hit++;
+            }
+            if (hit_data.demand_id != 0 && !hit_data.demand_reused) {
+                hit_data.demand_reused = true;
+                mark_demand_reused(hit_data.demand_id);
+            }
+            hit_data.was_demanded = true;
+            const uint64_t hit_key = make_pollution_key(vpn, asid);
+            displaced_by_spec_.erase(hit_key);
+            clear_dead_tracking_for_key(hit_key);
             auto &meta = sets_[resp.set_index].tags[resp.tag_way].stats_meta;
             meta.accessed_offset_bitmap |= (1ULL << addr.sector_offset);
             meta.rereference_count++;
@@ -543,11 +601,21 @@ LookupResponse DecoupledSTLB::lookup(uint64_t vpn, uint16_t asid, uint64_t /*cur
             stats_.stlb_sector_hits++;
             stats_.stlb_sector_hit_pte_misses++;
             stats_.stlb_total_misses++;
+            const uint64_t miss_key = make_pollution_key(vpn, asid);
+            if (displaced_by_spec_.erase(miss_key) > 0u) {
+                stats_.direct_pollution_misses++;
+            }
+            record_miss_for_dead_tracking(miss_key);
             break;
         }
         case LookupResult::SECTOR_MISS: {
             stats_.stlb_sector_misses++;
             stats_.stlb_total_misses++;
+            const uint64_t miss_key = make_pollution_key(vpn, asid);
+            if (displaced_by_spec_.erase(miss_key) > 0u) {
+                stats_.direct_pollution_misses++;
+            }
+            record_miss_for_dead_tracking(miss_key);
             break;
         }
     }
@@ -601,7 +669,7 @@ size_t DecoupledSTLB::find_owner(size_t set, size_t aux_way, bool record_stat) {
 size_t DecoupledSTLB::select_pte_victim(size_t set,
                                         const OwnershipBitmap &protected_aux_mask,
                                         size_t protected_tag_way,
-                                        bool prefer_invalid) const {
+                                        bool prefer_invalid) {
     assert(set < cfg_.num_sets);
 
     // Step 1: When allocating a single slot, prefer an invalid (free) auxiliary slot.
@@ -621,8 +689,44 @@ size_t DecoupledSTLB::select_pte_victim(size_t set,
         combined_protected = combined_protected | sets_[set].tags[protected_tag_way].ownership_bitmap;
     }
 
-    // Step 3: Select least-recently-used unprotected valid auxiliary way.
-    const auto &aux = sets_[set].aux;
+    auto &aux = sets_[set].aux;
+
+    // Step 3: Policy-specific victim selection across valid unprotected aux ways.
+    if (cfg_.pte_replacement == PTEReplacementPolicy::RRIP) {
+        // SRRIP (Static RRIP): find maximum RRPV among eligible valid victims.
+        // If none is at rrpv_max_, age all valid aux entries in the set by
+        // delta = (rrpv_max_ - max_rrpv), clamped to rrpv_max_, then select the
+        // first eligible way at rrpv_max_.
+        bool any_eligible = false;
+        uint8_t max_rrpv = 0;
+        for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
+            if (!aux[d].valid || combined_protected.test(d)) continue;
+            if (!any_eligible || aux[d].rrpv > max_rrpv) {
+                max_rrpv = aux[d].rrpv;
+                any_eligible = true;
+            }
+        }
+        if (!any_eligible) {
+            return INVALID_WAY;
+        }
+        if (max_rrpv < rrpv_max_) {
+            const uint8_t delta = static_cast<uint8_t>(rrpv_max_ - max_rrpv);
+            for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
+                if (!aux[d].valid) continue;
+                const uint32_t aged = static_cast<uint32_t>(aux[d].rrpv) + delta;
+                aux[d].rrpv = (aged > rrpv_max_) ? rrpv_max_ : static_cast<uint8_t>(aged);
+            }
+        }
+        for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
+            if (!aux[d].valid || combined_protected.test(d)) continue;
+            if (aux[d].rrpv == rrpv_max_) {
+                return d;
+            }
+        }
+        return INVALID_WAY;
+    }
+
+    // Default Level-1 policy: exact LRU (minimum monotonic last_access).
     size_t victim = INVALID_WAY;
     uint64_t oldest_seq = std::numeric_limits<uint64_t>::max();
 
@@ -684,22 +788,57 @@ uint64_t DecoupledSTLB::compute_sector_victim_key(size_t set, size_t tag_way, ui
             // Keyed primarily by occupancy (smaller = preferred victim),
             // with sector LRU as tie-breaker handled by caller.
             return static_cast<uint64_t>(tie_occ);
+
+        case SectorReplacementPolicy::SECTOR_RRIP:
+            // Handled directly by SRRIP aging path in select_sector_victim().
+            return tag.last_access;
     }
     return tag.last_access;
 }
 
-size_t DecoupledSTLB::select_sector_victim(size_t set, size_t protected_tag_way) const {
+size_t DecoupledSTLB::select_sector_victim(size_t set, size_t protected_tag_way) {
     assert(set < cfg_.num_sets);
 
     // Step 1: Prefer an invalid (free) tag slot.
-    const auto &tags = sets_[set].tags;
+    auto &tags = sets_[set].tags;
     for (size_t t = 0; t < cfg_.num_tag_ways; ++t) {
         if (!tags[t].valid && t != protected_tag_way) {
             return t;
         }
     }
 
-    // Step 2: Select a valid victim tag according to SectorReplacementPolicy.
+    // Step 2A: Independent Sector-level SRRIP (with in-place aging).
+    if (cfg_.sector_replacement == SectorReplacementPolicy::SECTOR_RRIP) {
+        bool any_eligible = false;
+        uint8_t max_rrpv = 0;
+        for (size_t t = 0; t < cfg_.num_tag_ways; ++t) {
+            if (!tags[t].valid || t == protected_tag_way) continue;
+            if (!any_eligible || tags[t].rrpv > max_rrpv) {
+                max_rrpv = tags[t].rrpv;
+                any_eligible = true;
+            }
+        }
+        if (!any_eligible) {
+            return INVALID_WAY;
+        }
+        if (max_rrpv < rrpv_max_) {
+            const uint8_t delta = static_cast<uint8_t>(rrpv_max_ - max_rrpv);
+            for (size_t t = 0; t < cfg_.num_tag_ways; ++t) {
+                if (!tags[t].valid) continue;
+                const uint32_t aged = static_cast<uint32_t>(tags[t].rrpv) + delta;
+                tags[t].rrpv = (aged > rrpv_max_) ? rrpv_max_ : static_cast<uint8_t>(aged);
+            }
+        }
+        for (size_t t = 0; t < cfg_.num_tag_ways; ++t) {
+            if (!tags[t].valid || t == protected_tag_way) continue;
+            if (tags[t].rrpv == rrpv_max_) {
+                return t;
+            }
+        }
+        return INVALID_WAY;
+    }
+
+    // Step 2B: Select a valid victim tag according to LRU / PTE-derived SectorReplacementPolicy.
     size_t victim = INVALID_WAY;
     uint64_t best_key = std::numeric_limits<uint64_t>::max();
     uint64_t best_lru_tie = std::numeric_limits<uint64_t>::max();
@@ -734,7 +873,6 @@ void DecoupledSTLB::record_sector_completion(const SectorTagEntry &tag_entry, ui
                                   : 0ULL;
 
     stats_.completed_sectors++;
-    stats_.evicted_sector_occupancy_histogram[occ]++;
     stats_.sector_initial_width_sum += meta.initial_width;
     stats_.sector_max_resident_width_sum += max_w;
     stats_.sector_distinct_offsets_accessed_sum += distinct_accessed;
@@ -760,6 +898,107 @@ void DecoupledSTLB::record_sector_completion(const SectorTagEntry &tag_entry, ui
     }
 }
 
+uint64_t DecoupledSTLB::victim_key_for_aux(size_t set, size_t aux_way) const {
+    assert(set < cfg_.num_sets);
+    assert(aux_way < cfg_.num_data_ways);
+    assert(sets_[set].aux[aux_way].valid);
+
+    // Const reverse lookup avoids inflating reverse_owner_lookups.
+    const size_t owner = find_owner_const(set, aux_way);
+    const SectorTagEntry &owner_tag = sets_[set].tags[owner];
+    const uint64_t victim_vpn = compose_vpn(owner_tag.sector_tag, set, sets_[set].aux[aux_way].sector_offset);
+    return make_pollution_key(victim_vpn, owner_tag.asid);
+}
+
+uint64_t DecoupledSTLB::register_demand_install(const std::vector<uint64_t> &evicted_victim_keys) {
+    const uint64_t id = next_demand_id_++;
+    if (!evicted_victim_keys.empty()) {
+        std::vector<uint64_t> &vlist = live_victims_by_demand_id_[id];
+        vlist.reserve(evicted_victim_keys.size());
+        for (uint64_t vk : evicted_victim_keys) {
+            displaced_by_dead_.erase(vk);
+            live_evictor_by_victim_[vk] = id;
+            vlist.push_back(vk);
+        }
+    }
+    return id;
+}
+
+void DecoupledSTLB::mark_demand_reused(uint64_t demand_id) {
+    if (demand_id == 0) return;
+    auto vit = live_victims_by_demand_id_.find(demand_id);
+    if (vit != live_victims_by_demand_id_.end()) {
+        for (uint64_t vk : vit->second) {
+            auto eit = live_evictor_by_victim_.find(vk);
+            if (eit != live_evictor_by_victim_.end() && eit->second == demand_id) {
+                live_evictor_by_victim_.erase(eit);
+            }
+        }
+        live_victims_by_demand_id_.erase(vit);
+    }
+    live_victim_misses_by_id_.erase(demand_id);
+}
+
+void DecoupledSTLB::finalize_demand_eviction(uint64_t demand_id, bool was_reused) {
+    if (demand_id == 0) return;
+    stats_.demand_ptes_evicted++;
+    if (was_reused) {
+        mark_demand_reused(demand_id);
+        return;
+    }
+
+    // Confirmed dead-on-arrival (0-reuse) demand PTE eviction.
+    stats_.dead_demand_evictions++;
+
+    // Case 2A: victims that already suffered a demand miss while this entry sat untouched.
+    auto mit = live_victim_misses_by_id_.find(demand_id);
+    if (mit != live_victim_misses_by_id_.end()) {
+        stats_.dead_entry_displacements    += mit->second;
+        stats_.dead_entry_pollution_misses += mit->second;
+        live_victim_misses_by_id_.erase(mit);
+    }
+
+    // Case 2B: victims that haven't missed yet -> promote to displaced_by_dead_.
+    auto vit = live_victims_by_demand_id_.find(demand_id);
+    if (vit != live_victims_by_demand_id_.end()) {
+        for (uint64_t vk : vit->second) {
+            auto eit = live_evictor_by_victim_.find(vk);
+            if (eit != live_evictor_by_victim_.end() && eit->second == demand_id) {
+                live_evictor_by_victim_.erase(eit);
+                displaced_by_dead_.insert(vk);
+                stats_.dead_entry_displacements++;
+            }
+        }
+        live_victims_by_demand_id_.erase(vit);
+    }
+}
+
+void DecoupledSTLB::clear_dead_tracking_for_key(uint64_t key) {
+    displaced_by_dead_.erase(key);
+    live_evictor_by_victim_.erase(key);
+}
+
+void DecoupledSTLB::record_miss_for_dead_tracking(uint64_t key) {
+    if (displaced_by_dead_.erase(key) > 0u) {
+        stats_.dead_entry_pollution_misses++;
+        return;
+    }
+    auto it = live_evictor_by_victim_.find(key);
+    if (it != live_evictor_by_victim_.end()) {
+        live_victim_misses_by_id_[it->second]++;
+        live_evictor_by_victim_.erase(it);
+    }
+}
+
+void DecoupledSTLB::record_spec_displacement_before_evict(size_t set, size_t aux_way) {
+    const uint64_t key = victim_key_for_aux(set, aux_way);
+    stats_.spec_displaced_ptes++;
+    if (sets_[set].data[aux_way].was_demanded) {
+        stats_.spec_displaced_demanded_ptes++;
+    }
+    displaced_by_spec_.insert(key);
+}
+
 void DecoupledSTLB::evict_pte(size_t set, size_t aux_way, uint64_t current_cycle) {
     assert(set < cfg_.num_sets);
     assert(aux_way < cfg_.num_data_ways);
@@ -769,11 +1008,15 @@ void DecoupledSTLB::evict_pte(size_t set, size_t aux_way, uint64_t current_cycle
     const size_t owner = find_owner(set, aux_way, /*record_stat=*/true);
     SectorTagEntry &owner_tag = sets_[set].tags[owner];
 
-    // Record per-refill-source PTE-level eviction statistics.
+    // Record per-refill-source PTE-level eviction & speculative/normal pollution stats.
     const size_t pte_src = static_cast<size_t>(sets_[set].data[aux_way].refill_source);
     if (pte_src < static_cast<size_t>(RefillSource::COUNT)) {
         stats_.refill_source_stats[pte_src].pte_evictions++;
     }
+    if (sets_[set].data[aux_way].spec_inserted && !sets_[set].data[aux_way].was_demanded) {
+        stats_.spec_ptes_evicted_unused++;
+    }
+    finalize_demand_eviction(sets_[set].data[aux_way].demand_id, sets_[set].data[aux_way].demand_reused);
 
     // Step 2: Clear ownership bit and invalidate Auxiliary + Data slot.
     owner_tag.ownership_bitmap.clear(aux_way);
@@ -790,6 +1033,10 @@ void DecoupledSTLB::evict_pte(size_t set, size_t aux_way, uint64_t current_cycle
         if (owner_tag.ownership_bitmap.any()) {
             for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
                 if (owner_tag.ownership_bitmap.test(d)) {
+                    if (sets_[set].data[d].spec_inserted && !sets_[set].data[d].was_demanded) {
+                        stats_.spec_ptes_evicted_unused++;
+                    }
+                    finalize_demand_eviction(sets_[set].data[d].demand_id, sets_[set].data[d].demand_reused);
                     sets_[set].aux[d].clear();
                     sets_[set].data[d].clear();
                 }
@@ -819,6 +1066,10 @@ size_t DecoupledSTLB::evict_sector(size_t set, size_t tag_way, uint64_t current_
     for (size_t i = 0; i < cfg_.num_data_ways; ++i) {
         if (bitmap.test(i)) {
             assert(sets_[set].aux[i].valid && "Owned auxiliary slot must be valid");
+            if (sets_[set].data[i].spec_inserted && !sets_[set].data[i].was_demanded) {
+                stats_.spec_ptes_evicted_unused++;
+            }
+            finalize_demand_eviction(sets_[set].data[i].demand_id, sets_[set].data[i].demand_reused);
             sets_[set].aux[i].clear();
             sets_[set].data[i].clear();
             ++freed_slots;
@@ -828,6 +1079,9 @@ size_t DecoupledSTLB::evict_sector(size_t set, size_t tag_way, uint64_t current_
 
     tag.clear();
     stats_.sector_level_evictions++;
+    if (freed_slots <= cfg_.sector_width) {
+        stats_.sector_level_eviction_width_histogram[freed_slots]++;
+    }
     return freed_slots;
 }
 
@@ -888,6 +1142,18 @@ uint64_t DecoupledSTLB::compute_speculative_timestamp(size_t set, uint64_t deman
     return (demand_seq > 1ULL) ? (demand_seq - 1ULL) : 1ULL;
 }
 
+uint8_t DecoupledSTLB::compute_speculative_rrpv() const {
+    // Under SRRIP, demanded PTEs install at long re-reference (rrpv_max_ - 1).
+    // Speculative neighbors install at:
+    //   - DEMAND_MRU: same long re-reference tier (rrpv_max_ - 1).
+    //   - BELOW_DEMAND / LRU_PRIORITY: distant re-reference (rrpv_max_) so
+    //     unused prefetched neighbors are evicted first unless promoted by a hit.
+    if (cfg_.spec_insert_policy == SpeculativeInsertPolicy::DEMAND_MRU) {
+        return rrpv_insert_long_;
+    }
+    return rrpv_max_;
+}
+
 // =============================================================================
 // Fill Engine: Sector Insertion & Post-Insertion Expansion (Sections 9, 10, 12)
 // =============================================================================
@@ -940,6 +1206,7 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
         OwnershipBitmap protected_aux; // No newly allocated slots yet.
 
         // Check for a free auxiliary slot (Case 1 vs Case 2).
+        std::vector<uint64_t> demand_evicted_victims;
         size_t alloc_way = find_free_aux_way(set, protected_aux);
         if (alloc_way == INVALID_WAY) {
             // Case 2: Existing sector expansion, no free PTE slots -> PTE-level replacement.
@@ -960,6 +1227,7 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
                 if (cfg_.enable_debug_validation) validate_set(set);
                 return result;
             }
+            demand_evicted_victims.push_back(victim_key_for_aux(set, victim_aux));
             evict_pte(set, victim_aux, current_cycle);
             result.pte_evictions++;
             alloc_way = victim_aux;
@@ -970,15 +1238,23 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
         sets_[set].aux[alloc_way].valid         = true;
         sets_[set].aux[alloc_way].sector_offset = addr.sector_offset;
         sets_[set].aux[alloc_way].last_access   = seq;
+        sets_[set].aux[alloc_way].rrpv          = rrpv_insert_long_;
 
         sets_[set].data[alloc_way].ppn           = ppn;
         sets_[set].data[alloc_way].stalls        = stalls;
         sets_[set].data[alloc_way].refill_source = refill_source;
         sets_[set].data[alloc_way].was_demanded  = true;
+        sets_[set].data[alloc_way].spec_inserted = false;
+        sets_[set].data[alloc_way].demand_reused = false;
+        const uint64_t exp_key = make_pollution_key(vpn, asid);
+        displaced_by_spec_.erase(exp_key);
+        clear_dead_tracking_for_key(exp_key);
+        sets_[set].data[alloc_way].demand_id     = register_demand_install(demand_evicted_victims);
 
         SectorTagEntry &tag = sets_[set].tags[dest_tag];
         tag.ownership_bitmap.set(alloc_way);
         tag.last_access = seq;
+        tag.rrpv        = 0u; // Expanding an existing sector is a sector-level hit -> promote RRPV to 0.
 
         // Update sector instrumentation metadata.
         const uint32_t new_occ = static_cast<uint32_t>(tag.ownership_bitmap.count());
@@ -1074,6 +1350,7 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
     const bool enough_free_ptes = (free_aux >= needed);
 
     OwnershipBitmap protected_aux; // No slots allocated for this sector yet.
+    std::vector<uint64_t> demand_evicted_victims;
 
     if (has_free_tag && enough_free_ptes) {
         // Case 3: Both a tag slot and sufficient PTE slots are already free.
@@ -1088,6 +1365,10 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
         }
 
         const size_t deficit = needed - free_aux;
+        // Only 1 slot is strictly required for the demanded PTE; any additional
+        // PTE evictions beyond `demand_deficit` are caused purely by speculative
+        // neighboring PTE insertions.
+        const size_t demand_deficit = (free_aux == 0u) ? 1u : 0u;
         for (size_t k = 0; k < deficit; ++k) {
             const size_t victim_aux = select_pte_victim(set, protected_aux, INVALID_WAY, /*prefer_invalid=*/false);
             if (victim_aux == INVALID_WAY) {
@@ -1095,6 +1376,11 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
                 result.outcome = FillOutcome::ALLOCATION_FAILED;
                 if (cfg_.enable_debug_validation) validate_set(set);
                 return result;
+            }
+            if (k >= demand_deficit) {
+                record_spec_displacement_before_evict(set, victim_aux);
+            } else {
+                demand_evicted_victims.push_back(victim_key_for_aux(set, victim_aux));
             }
             evict_pte(set, victim_aux, current_cycle);
             result.pte_evictions++;
@@ -1118,6 +1404,15 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
             if (cfg_.enable_debug_validation) validate_set(set);
             return result;
         }
+        {
+            const SectorTagEntry &vtag = sets_[set].tags[victim_tag];
+            for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
+                if (vtag.ownership_bitmap.test(d)) {
+                    const uint64_t vvpn = compose_vpn(vtag.sector_tag, set, sets_[set].aux[d].sector_offset);
+                    demand_evicted_victims.push_back(make_pollution_key(vvpn, vtag.asid));
+                }
+            }
+        }
         evict_sector(set, victim_tag, current_cycle);
         result.sector_evictions++;
         tag_way = victim_tag;
@@ -1139,12 +1434,23 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
             if (cfg_.enable_debug_validation) validate_set(set);
             return result;
         }
+        {
+            const SectorTagEntry &vtag = sets_[set].tags[victim_tag];
+            for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
+                if (vtag.ownership_bitmap.test(d)) {
+                    const uint64_t vvpn = compose_vpn(vtag.sector_tag, set, sets_[set].aux[d].sector_offset);
+                    demand_evicted_victims.push_back(make_pollution_key(vvpn, vtag.asid));
+                }
+            }
+        }
         evict_sector(set, victim_tag, current_cycle);
         result.sector_evictions++;
         tag_way = victim_tag;
 
         // Recalculate free PTE slots after sector eviction; evict only the
         // exact remaining deficit (never evict more entries than required).
+        // Since evict_sector() always frees >= 1 slot for the demanded PTE,
+        // every extra PTE eviction here is caused purely by speculative neighbors.
         free_aux = count_free_aux_ways(set);
         if (free_aux < needed) {
             const size_t extra_deficit = needed - free_aux;
@@ -1156,6 +1462,7 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
                     if (cfg_.enable_debug_validation) validate_set(set);
                     return result;
                 }
+                record_spec_displacement_before_evict(set, victim_aux);
                 evict_pte(set, victim_aux, current_cycle);
                 result.pte_evictions++;
                 stats_.additional_pte_evictions_after_sector_eviction++;
@@ -1172,13 +1479,15 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
     // -------------------------------------------------------------------------
     const uint64_t demand_seq = ++access_seq_;
     const uint64_t spec_seq   = compute_speculative_timestamp(set, demand_seq);
+    const uint8_t  spec_rrpv  = compute_speculative_rrpv();
 
     SectorTagEntry &new_tag = sets_[set].tags[tag_way];
     new_tag.clear();
-    new_tag.valid      = true;
-    new_tag.sector_tag = addr.sector_tag;
-    new_tag.asid       = addr.asid;
+    new_tag.valid       = true;
+    new_tag.sector_tag  = addr.sector_tag;
+    new_tag.asid        = addr.asid;
     new_tag.last_access = demand_seq;
+    new_tag.rrpv        = rrpv_insert_long_; // Standard SRRIP long re-reference insertion.
 
     size_t demand_way = INVALID_WAY;
     for (size_t idx = 0; idx < candidates.size(); ++idx) {
@@ -1192,11 +1501,25 @@ FillResult DecoupledSTLB::fill(uint64_t vpn,
         sets_[set].aux[slot].valid         = true;
         sets_[set].aux[slot].sector_offset = cand.offset;
         sets_[set].aux[slot].last_access   = cand.is_demand ? demand_seq : spec_seq;
+        sets_[set].aux[slot].rrpv          = cand.is_demand ? rrpv_insert_long_ : spec_rrpv;
 
         sets_[set].data[slot].ppn           = cand.ppn;
         sets_[set].data[slot].stalls        = stalls;
         sets_[set].data[slot].refill_source = refill_source;
         sets_[set].data[slot].was_demanded  = cand.is_demand;
+        sets_[set].data[slot].spec_inserted = !cand.is_demand;
+        sets_[set].data[slot].demand_reused = false;
+
+        const uint64_t installed_vpn = compose_vpn(addr.sector_tag, addr.set_index, cand.offset);
+        const uint64_t installed_key = make_pollution_key(installed_vpn, addr.asid);
+        displaced_by_spec_.erase(installed_key);
+        clear_dead_tracking_for_key(installed_key);
+        if (cand.is_demand) {
+            sets_[set].data[slot].demand_id = register_demand_install(demand_evicted_victims);
+        } else {
+            sets_[set].data[slot].demand_id = 0;
+            stats_.spec_ptes_inserted++;
+        }
 
         new_tag.ownership_bitmap.set(slot);
         if (cand.is_demand) {
@@ -1248,6 +1571,7 @@ bool DecoupledSTLB::invalidate_vpn(uint64_t vpn, uint16_t asid, uint64_t current
     assert(owner == found.tag_way && "Reverse ownership must match forward lookup tag way");
 
     SectorTagEntry &owner_tag = sets_[found.set_index].tags[owner];
+    mark_demand_reused(sets_[found.set_index].data[found.data_way].demand_id);
     owner_tag.ownership_bitmap.clear(found.data_way);
     sets_[found.set_index].aux[found.data_way].clear();
     sets_[found.set_index].data[found.data_way].clear();
@@ -1272,6 +1596,7 @@ size_t DecoupledSTLB::invalidate_asid(uint16_t asid, uint64_t current_cycle) {
                 const OwnershipBitmap bmp = tag.ownership_bitmap;
                 for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
                     if (bmp.test(d)) {
+                        mark_demand_reused(sets_[s].data[d].demand_id);
                         sets_[s].aux[d].clear();
                         sets_[s].data[d].clear();
                     }
@@ -1313,6 +1638,7 @@ void DecoupledSTLB::validate_set(size_t set) const {
         }
 
         ++valid_tag_count;
+        assert(tag.rrpv <= rrpv_max_ && "Tag RRPV exceeds rrpv_max_");
 
         // Invariant 8: No two valid tags represent the same sector identity within a set.
         for (size_t t2 = t + 1; t2 < cfg_.num_tag_ways; ++t2) {
@@ -1364,6 +1690,7 @@ void DecoupledSTLB::validate_set(size_t set) const {
     for (size_t d = 0; d < cfg_.num_data_ways; ++d) {
         if (st.aux[d].valid) {
             ++valid_aux_count;
+            assert(st.aux[d].rrpv <= rrpv_max_ && "Aux RRPV exceeds rrpv_max_");
             // Invariant 1: Every valid auxiliary entry has exactly one owning sector.
             assert(aux_owner_counts[d] == 1u && "Invariant 1 violated: valid aux entry owner_count != 1");
             // Invariant 9 (double-check): offset within configured sector width.
@@ -1439,9 +1766,15 @@ HardwareStorageBreakdown DecoupledSTLB::compute_hardware_storage() const {
 
     hw.total_raw_bits = hw.tag_directory_bits + hw.aux_directory_bits + hw.data_array_bits;
 
-    // Replacement metadata reported separately: exact LRU age bits per tag & data way.
-    hw.tag_lru_bits_per_way = ceil_log2(cfg_.num_tag_ways);
-    hw.pte_lru_bits_per_way = ceil_log2(cfg_.num_data_ways);
+    // Replacement metadata reported separately:
+    //   - LRU:   ceil(log2(ways)) bits per way
+    //   - SRRIP: rrip_bits (M) per way
+    hw.tag_lru_bits_per_way = (cfg_.sector_replacement == SectorReplacementPolicy::SECTOR_RRIP)
+                                  ? cfg_.rrip_bits
+                                  : ceil_log2(cfg_.num_tag_ways);
+    hw.pte_lru_bits_per_way = (cfg_.pte_replacement == PTEReplacementPolicy::RRIP)
+                                  ? cfg_.rrip_bits
+                                  : ceil_log2(cfg_.num_data_ways);
     hw.replacement_meta_bits =
         static_cast<uint64_t>(cfg_.num_sets) * cfg_.num_tag_ways * hw.tag_lru_bits_per_way +
         static_cast<uint64_t>(cfg_.num_sets) * cfg_.num_data_ways * hw.pte_lru_bits_per_way;
@@ -1481,6 +1814,7 @@ void DecoupledSTLB::print_stats(std::ostream &out, uint32_t cpu) const {
         << " lookup_latency=" << cfg_.lookup_latency
         << " pte_repl=" << to_string(cfg_.pte_replacement)
         << " sector_repl=" << to_string(cfg_.sector_replacement)
+        << " rrip_bits=" << cfg_.rrip_bits
         << " spec_recency=" << to_string(cfg_.spec_insert_policy)
         << " reverse_map=" << to_string(cfg_.reverse_mapping)
         << " use_asid=" << (cfg_.use_asid ? 1 : 0) << std::endl;
@@ -1525,11 +1859,41 @@ void DecoupledSTLB::print_stats(std::ostream &out, uint32_t cpu) const {
         << " sector_inval_due_to_last_pte=" << stats_.sector_invalidations_due_to_last_pte_eviction
         << " reverse_owner_lookups=" << stats_.reverse_owner_lookups << std::endl;
 
+    out << "  SECTOR_LEVEL_EVICTION_WIDTH_HIST (1.." << cfg_.sector_width << "):";
+    for (uint32_t w = 1; w <= cfg_.sector_width; ++w)
+        out << ' ' << stats_.sector_level_eviction_width_histogram[w];
+    out << std::endl;
+
     out << "PRESSURE:"
         << " tag_pressure=" << stats_.tag_pressure_events
         << " data_pressure=" << stats_.data_pressure_events
         << " combined_pressure=" << stats_.combined_pressure_events
         << " addl_pte_evict_after_sector_evict=" << stats_.additional_pte_evictions_after_sector_eviction << std::endl;
+
+    out << "POLLUTION & SPECULATIVE WASTE:"
+        << " spec_ptes_inserted=" << stats_.spec_ptes_inserted
+        << " spec_ptes_hit=" << stats_.spec_ptes_hit
+        << " spec_ptes_evicted_unused=" << stats_.spec_ptes_evicted_unused
+        << " spec_acc=" << (100.0 * safe_div(static_cast<double>(stats_.spec_ptes_hit),
+                                             static_cast<double>(stats_.spec_ptes_inserted))) << "%"
+        << " spec_waste=" << (100.0 * safe_div(static_cast<double>(stats_.spec_ptes_evicted_unused),
+                                               static_cast<double>(stats_.spec_ptes_inserted))) << "%"
+        << " spec_displaced_ptes=" << stats_.spec_displaced_ptes
+        << " spec_displaced_demanded=" << stats_.spec_displaced_demanded_ptes
+        << " direct_pollution_misses=" << stats_.direct_pollution_misses
+        << " direct_pollution_pct=" << (100.0 * safe_div(static_cast<double>(stats_.direct_pollution_misses),
+                                                         static_cast<double>(stats_.stlb_total_misses))) << "%"
+        << std::endl;
+    out << "  NORMAL (DEAD-DEMAND) POLLUTION:"
+        << " demand_ptes_evicted=" << stats_.demand_ptes_evicted
+        << " dead_demand_evictions=" << stats_.dead_demand_evictions
+        << " dead_demand_pct=" << (100.0 * safe_div(static_cast<double>(stats_.dead_demand_evictions),
+                                                    static_cast<double>(stats_.demand_ptes_evicted))) << "%"
+        << " dead_entry_displacements=" << stats_.dead_entry_displacements
+        << " dead_entry_pollution_misses=" << stats_.dead_entry_pollution_misses
+        << " dead_entry_pollution_pct=" << (100.0 * safe_div(static_cast<double>(stats_.dead_entry_pollution_misses),
+                                                             static_cast<double>(stats_.stlb_total_misses))) << "%"
+        << std::endl;
 
     out << "OCCUPANCY (sampled every " << cfg_.occupancy_sample_interval << " accesses + end, samples="
         << stats_.occupancy_samples << "):"
@@ -1542,11 +1906,6 @@ void DecoupledSTLB::print_stats(std::ostream &out, uint32_t cpu) const {
     out << "  RESIDENT_SECTOR_OCCUPANCY_HIST (1.." << cfg_.sector_width << "):";
     for (uint32_t w = 1; w <= cfg_.sector_width; ++w)
         out << ' ' << stats_.resident_sector_occupancy_histogram[w];
-    out << std::endl;
-
-    out << "  EVICTED_SECTOR_OCCUPANCY_HIST (1.." << cfg_.sector_width << "):";
-    for (uint32_t w = 1; w <= cfg_.sector_width; ++w)
-        out << ' ' << stats_.evicted_sector_occupancy_histogram[w];
     out << std::endl;
 
     const double comp = static_cast<double>(stats_.completed_sectors);
@@ -1610,6 +1969,7 @@ void DecoupledSTLB::print_csv_stats(std::ostream &csv, uint32_t cpu) const {
     emit("sector_width", cfg_.sector_width);
     emit("initial_insertion_width", cfg_.initial_insertion_width);
     emit("lookup_latency", cfg_.lookup_latency);
+    emit("rrip_bits", cfg_.rrip_bits);
 
     // Lookup stats
     emit("accesses", stats_.stlb_accesses);
@@ -1633,11 +1993,39 @@ void DecoupledSTLB::print_csv_stats(std::ostream &csv, uint32_t cpu) const {
     emit("sector_level_evictions", stats_.sector_level_evictions);
     emit("pte_evictions_due_to_sector_replacement", stats_.pte_evictions_due_to_sector_replacement);
     emit("sector_invalidations_due_to_last_pte_eviction", stats_.sector_invalidations_due_to_last_pte_eviction);
+    emit_hist("sector_level_eviction_width_hist", stats_.sector_level_eviction_width_histogram, 1);
     emit("tag_pressure_events", stats_.tag_pressure_events);
     emit("data_pressure_events", stats_.data_pressure_events);
     emit("combined_pressure_events", stats_.combined_pressure_events);
     emit("additional_pte_evictions_after_sector_eviction", stats_.additional_pte_evictions_after_sector_eviction);
     emit("reverse_owner_lookups", stats_.reverse_owner_lookups);
+
+    // Pollution & speculative waste stats
+    emit("spec_ptes_inserted", stats_.spec_ptes_inserted);
+    emit("spec_ptes_hit", stats_.spec_ptes_hit);
+    emit("spec_ptes_evicted_unused", stats_.spec_ptes_evicted_unused);
+    emit_d("spec_pte_accuracy_pct",
+           100.0 * safe_div(static_cast<double>(stats_.spec_ptes_hit),
+                            static_cast<double>(stats_.spec_ptes_inserted)));
+    emit_d("spec_pte_waste_pct",
+           100.0 * safe_div(static_cast<double>(stats_.spec_ptes_evicted_unused),
+                            static_cast<double>(stats_.spec_ptes_inserted)));
+    emit("spec_displaced_ptes", stats_.spec_displaced_ptes);
+    emit("spec_displaced_demanded_ptes", stats_.spec_displaced_demanded_ptes);
+    emit("direct_pollution_misses", stats_.direct_pollution_misses);
+    emit_d("direct_pollution_miss_pct",
+           100.0 * safe_div(static_cast<double>(stats_.direct_pollution_misses),
+                            static_cast<double>(stats_.stlb_total_misses)));
+    emit("demand_ptes_evicted", stats_.demand_ptes_evicted);
+    emit("dead_demand_evictions", stats_.dead_demand_evictions);
+    emit_d("dead_demand_eviction_pct",
+           100.0 * safe_div(static_cast<double>(stats_.dead_demand_evictions),
+                            static_cast<double>(stats_.demand_ptes_evicted)));
+    emit("dead_entry_displacements", stats_.dead_entry_displacements);
+    emit("dead_entry_pollution_misses", stats_.dead_entry_pollution_misses);
+    emit_d("dead_entry_pollution_miss_pct",
+           100.0 * safe_div(static_cast<double>(stats_.dead_entry_pollution_misses),
+                            static_cast<double>(stats_.stlb_total_misses)));
 
     // Occupancy stats
     emit("occupancy_samples", stats_.occupancy_samples);
@@ -1657,7 +2045,6 @@ void DecoupledSTLB::print_csv_stats(std::ostream &csv, uint32_t cpu) const {
            safe_div(static_cast<double>(stats_.free_tag_slots_at_data_pressure_sum),
                     static_cast<double>(stats_.free_tag_slots_at_data_pressure_events)));
     emit_hist("resident_sector_occupancy_hist", stats_.resident_sector_occupancy_histogram, 1);
-    emit_hist("evicted_sector_occupancy_hist", stats_.evicted_sector_occupancy_histogram, 1);
     emit_hist("free_pte_slots_at_tag_pressure_hist", stats_.free_pte_slots_at_tag_pressure_hist, 0);
     emit_hist("free_tag_slots_at_data_pressure_hist", stats_.free_tag_slots_at_data_pressure_hist, 0);
 

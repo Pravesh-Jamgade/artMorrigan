@@ -38,6 +38,8 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace safar {
@@ -71,17 +73,20 @@ enum class FillOutcome : uint8_t {
 
 /// Level-1 (PTE/Auxiliary-way) replacement policy.
 enum class PTEReplacementPolicy : uint8_t {
-    LRU = 0 ///< Least-Recently-Used across auxiliary/data ways.
+    LRU  = 0, ///< Least-Recently-Used across auxiliary/data ways.
+    RRIP = 1  ///< Static Re-Reference Interval Prediction (SRRIP, M-bit RRPV).
 };
 
 /// Level-2 (Sector/Tag-way) replacement policy (Section 11).
-/// Modular dispatch allows future policies without modifying directory structures.
+/// Modular dispatch allows combining Tag Directory (LRU/RRIP/...) independently
+/// with Auxiliary/Data Directory (LRU/RRIP).
 enum class SectorReplacementPolicy : uint8_t {
-    SECTOR_LRU = 0,       ///< Independent sector-level LRU (default initial policy).
-    OLDEST_PTE = 1,       ///< Evict sector whose oldest owned PTE is least recent.
-    YOUNGEST_PTE = 2,     ///< Evict sector whose youngest owned PTE is least recent.
-    AVERAGE_PTE_AGE = 3,  ///< Evict sector with lowest mean PTE last_access timestamp.
-    MINIMUM_OCCUPANCY = 4 ///< Evict sector owning the fewest PTEs (LRU tie-break).
+    SECTOR_LRU        = 0, ///< Independent sector-level LRU (default initial policy).
+    OLDEST_PTE        = 1, ///< Evict sector whose oldest owned PTE is least recent.
+    YOUNGEST_PTE      = 2, ///< Evict sector whose youngest owned PTE is least recent.
+    AVERAGE_PTE_AGE   = 3, ///< Evict sector with lowest mean PTE last_access timestamp.
+    MINIMUM_OCCUPANCY = 4, ///< Evict sector owning the fewest PTEs (LRU tie-break).
+    SECTOR_RRIP       = 5  ///< Independent sector-level SRRIP (M-bit RRPV).
 };
 
 /// Insertion recency policy for speculatively prefilled neighboring PTEs (Section 11).
@@ -244,6 +249,7 @@ struct DecoupledSTLBConfig {
     bool     use_asid = false;                 ///< Include ASID/PCID in sector tag identity & matching.
     uint32_t asid_bits = 0;                    ///< Architectural ASID/PCID width (accounted separately).
     uint32_t occupancy_sample_interval = 1000; ///< Sample resident occupancy every N demand accesses.
+    uint32_t rrip_bits = 2;                    ///< Bit width M of RRPV counters when RRIP is used (1..7, default 2 => RRPV_MAX=3).
     bool     enable_debug_validation = true;   ///< Run 12-invariant validate_set() on every mutation.
 
     PTEReplacementPolicy    pte_replacement    = PTEReplacementPolicy::LRU;
@@ -341,6 +347,7 @@ struct SectorTagEntry {
     uint16_t        asid = 0;
     OwnershipBitmap ownership_bitmap; ///< Bit i == 1 iff this sector owns Aux[i] & Data[i].
     uint64_t        last_access = 0;  ///< Monotonic access sequence for exact Sector LRU.
+    uint8_t         rrpv = 0;         ///< M-bit Re-Reference Prediction Value for Sector SRRIP.
 
     /// Simulator-only lifetime/footprint tracking (excluded from hardware area).
     SectorInstrumentation stats_meta;
@@ -351,6 +358,7 @@ struct SectorTagEntry {
         asid = 0;
         ownership_bitmap.clear_all();
         last_access = 0;
+        rrpv = 0;
         stats_meta.reset();
     }
 };
@@ -365,11 +373,13 @@ struct AuxEntry {
     bool     valid = false;
     uint8_t  sector_offset = 0; ///< Intra-sector offset in [0, sector_width - 1].
     uint64_t last_access = 0;   ///< Monotonic access sequence for exact PTE-level LRU.
+    uint8_t  rrpv = 0;          ///< M-bit Re-Reference Prediction Value for PTE-level SRRIP.
 
     void clear() {
         valid = false;
         sector_offset = 0;
         last_access = 0;
+        rrpv = 0;
     }
 };
 
@@ -381,12 +391,18 @@ struct PTEDataEntry {
     uint64_t     stalls = 0;                        ///< Optional prefetch stall metadata (ChampSim compat).
     RefillSource refill_source = RefillSource::OTHER; ///< PTW source that brought this PTE in.
     bool         was_demanded = false;              ///< Instrumentation: true if demanded or hit.
+    bool         spec_inserted = false;             ///< Instrumentation: true if installed as speculative neighbor in current ROI.
+    uint64_t     demand_id = 0;                     ///< Instrumentation: non-zero ID for ROI-installed demanded PTEs.
+    bool         demand_reused = false;             ///< Instrumentation: true if demanded PTE got >=1 subsequent demand hit.
 
     void clear() {
         ppn = 0;
         stalls = 0;
         refill_source = RefillSource::OTHER;
         was_demanded = false;
+        spec_inserted = false;
+        demand_id = 0;
+        demand_reused = false;
     }
 };
 
@@ -471,6 +487,11 @@ struct DecoupledSTLBStats {
     uint64_t sector_level_evictions = 0;
     uint64_t pte_evictions_due_to_sector_replacement = 0;
     uint64_t sector_invalidations_due_to_last_pte_eviction = 0;
+    /// Histogram [0..sector_width] (bins 1..W populated) of how many valid PTEs
+    /// were invalidated when a Tag Directory replacement invoked evict_sector().
+    /// Excludes last-PTE contractions and end-of-ROI flushes; bin W counts
+    /// tag evictions that wiped out a full W-PTE sector.
+    std::vector<uint64_t> sector_level_eviction_width_histogram;
 
     uint64_t tag_pressure_events = 0;      ///< New sector: tag full, PTE slots sufficient.
     uint64_t data_pressure_events = 0;     ///< Expansion or new sector w/ free tag: PTE slots full.
@@ -487,7 +508,6 @@ struct DecoupledSTLBStats {
     uint64_t sampled_total_tag_slots_sum = 0;
     uint64_t sampled_total_data_slots_sum = 0;
     std::vector<uint64_t> resident_sector_occupancy_histogram; ///< [0..sector_width], 1..W populated.
-    std::vector<uint64_t> evicted_sector_occupancy_histogram;  ///< [0..sector_width], 1..W populated.
 
     // Pressure-point slack distributions
     uint64_t free_pte_slots_at_tag_pressure_events = 0;
@@ -511,6 +531,20 @@ struct DecoupledSTLBStats {
 
     // --- Translation refill cost statistics (Section 14.6) ---
     std::array<RefillSourceStats, static_cast<size_t>(RefillSource::COUNT)> refill_source_stats;
+
+    // --- Pollution & speculative waste statistics ---
+    uint64_t spec_ptes_inserted = 0;           ///< Speculative neighboring PTEs installed.
+    uint64_t spec_ptes_hit = 0;                ///< Speculative PTEs hit by >=1 demand lookup before eviction.
+    uint64_t spec_ptes_evicted_unused = 0;     ///< Speculative PTEs evicted without ever being demanded.
+    uint64_t spec_displaced_ptes = 0;          ///< Valid PTEs directly evicted to make room for speculative neighbors.
+    uint64_t spec_displaced_demanded_ptes = 0; ///< Subset of spec_displaced_ptes whose victim had been demanded/hit.
+    uint64_t direct_pollution_misses = 0;      ///< Demand misses whose VPN was directly displaced by a speculative fill.
+
+    // --- Normal (demand-side / zero-reuse) pollution statistics ---
+    uint64_t demand_ptes_evicted = 0;          ///< Demanded PTEs evicted during ROI (excludes flush).
+    uint64_t dead_demand_evictions = 0;        ///< Demanded PTEs evicted with 0 subsequent demand hits.
+    uint64_t dead_entry_displacements = 0;     ///< Valid PTEs evicted by a demanded PTE that later died with 0 hits.
+    uint64_t dead_entry_pollution_misses = 0;  ///< Demand misses on PTEs displaced by a dead (0-reuse) demanded PTE.
 
     void reset(uint32_t sector_width, uint32_t num_tag_ways, uint32_t num_data_ways);
 };
@@ -605,17 +639,18 @@ public:
 
     /// Level-1 victim selection: select an auxiliary/data way to allocate/evict.
     /// When `prefer_invalid` is true (default), prefers invalid slots first;
-    /// otherwise selects an LRU valid victim excluding any way in
+    /// otherwise selects a valid victim using PTEReplacementPolicy (LRU or SRRIP,
+    /// performing SRRIP aging in-place when needed) while excluding any way in
     /// `protected_aux_mask` or owned by `protected_tag_way`.
     size_t select_pte_victim(size_t set,
                              const OwnershipBitmap &protected_aux_mask,
                              size_t protected_tag_way = INVALID_WAY,
-                             bool prefer_invalid = true) const;
+                             bool prefer_invalid = true);
 
     /// Level-2 victim selection: select a Tag Directory way to allocate/evict.
     /// Prefers invalid tags; otherwise applies the configured SectorReplacementPolicy
-    /// excluding `protected_tag_way`.
-    size_t select_sector_victim(size_t set, size_t protected_tag_way = INVALID_WAY) const;
+    /// (SECTOR_LRU, SECTOR_RRIP with in-place aging, etc.) excluding `protected_tag_way`.
+    size_t select_sector_victim(size_t set, size_t protected_tag_way = INVALID_WAY);
 
     /// Evict a single valid PTE slot via reverse ownership lookup.
     /// Shrinks the parent sector; invalidates the parent sector tag if its last
@@ -689,9 +724,44 @@ private:
     uint64_t offset_mask_ = 0x3ULL;
     uint64_t set_mask_ = 0x7FULL;
 
+    // Derived RRIP saturation bounds (precomputed in init() from cfg_.rrip_bits)
+    uint8_t  rrpv_max_ = 3;         ///< (1 << rrip_bits) - 1 (distant re-reference)
+    uint8_t  rrpv_insert_long_ = 2; ///< rrpv_max_ - 1 (standard SRRIP long insertion)
+
     // Monotonically increasing access sequence number for unambiguous exact LRU
     // ordering even when multiple accesses occur in the same simulator cycle.
     uint64_t access_seq_ = 0;
+
+    // Instrumentation-only direct pollution filter: VPNs (with ASID when enabled)
+    // evicted specifically to create room for speculative neighboring PTEs.
+    std::unordered_set<uint64_t> displaced_by_spec_;
+
+    // Instrumentation-only normal (dead-on-arrival demand) pollution tracker:
+    // tracks victims evicted by ROI-installed demanded PTEs and credits
+    // dead_entry_pollution_misses iff the evicting demanded PTE dies with 0 hits.
+    uint64_t next_demand_id_ = 1;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> live_victims_by_demand_id_;
+    std::unordered_map<uint64_t, uint64_t>              live_evictor_by_victim_;
+    std::unordered_map<uint64_t, uint32_t>              live_victim_misses_by_id_;
+    std::unordered_set<uint64_t>                        displaced_by_dead_;
+
+    inline uint64_t make_pollution_key(uint64_t vpn, uint16_t asid) const {
+        return cfg_.use_asid
+                   ? ((static_cast<uint64_t>(asid) << 48) | (vpn & ((1ULL << 48) - 1ULL)))
+                   : vpn;
+    }
+
+    // Helper: record victim VPN in direct pollution filter before a speculative-
+    // driven PTE eviction (Cases 4 & 6 in fill()). Does not affect hardware state.
+    void record_spec_displacement_before_evict(size_t set, size_t aux_way);
+
+    // Helpers for normal (dead-on-arrival demand) pollution tracking:
+    uint64_t register_demand_install(const std::vector<uint64_t> &evicted_victim_keys);
+    void     mark_demand_reused(uint64_t demand_id);
+    void     finalize_demand_eviction(uint64_t demand_id, bool was_reused);
+    void     clear_dead_tracking_for_key(uint64_t key);
+    void     record_miss_for_dead_tracking(uint64_t key);
+    uint64_t victim_key_for_aux(size_t set, size_t aux_way) const;
 
     // Helper: check whether tag entry `t` in `set` matches (sector_tag, asid).
     inline bool tag_matches(const SectorTagEntry &entry, uint64_t sector_tag, uint16_t asid) const {
@@ -719,8 +789,11 @@ private:
     // Helper: build the auxiliary offset-match bitmap for `requested_offset` in `set`.
     OwnershipBitmap build_offset_match_bitmap(size_t set, uint8_t requested_offset) const;
 
-    // Helper: compute recency timestamp for a newly installed speculative neighbor PTE.
+    // Helper: compute recency timestamp for a newly installed speculative neighbor PTE (LRU).
     uint64_t compute_speculative_timestamp(size_t set, uint64_t demand_seq) const;
+
+    // Helper: compute initial RRPV for a newly installed speculative neighbor PTE (SRRIP).
+    uint8_t compute_speculative_rrpv() const;
 
     // Helper: record lifetime, occupancy, and refill-source metrics when a sector leaves.
     void record_sector_completion(const SectorTagEntry &tag_entry, uint64_t current_cycle);
