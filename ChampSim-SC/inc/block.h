@@ -53,6 +53,7 @@ class BLOCK {
 
 		// replacement state
 		uint32_t lru;
+		uint8_t  rrpv; // M-bit Re-Reference Prediction Value (used when STLB uses SRRIP)
 
 		BLOCK() {
 			valid = 0;
@@ -87,6 +88,7 @@ class BLOCK {
 			instr_id = 0;
 
 			lru = 0;
+			rrpv = 3;
 
 			stalls=0;
 			rereference_count = 0;

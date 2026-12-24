@@ -302,6 +302,8 @@ void write_csv_stats()
 			write_csv_scalar(csv, prefix + "STLB_pollution_dead_entry_misses", pol.dead_entry_pollution_misses);
 			write_csv_scalar(csv, prefix + "STLB_pollution_dead_entry_miss_pct", dead_mpct);
 		}
+		write_csv_scalar(csv, prefix + "STLB_repl_policy", (stlb_repl_policy == STLB_REPL_RRIP ? "RRIP" : "LRU"));
+		write_csv_scalar(csv, prefix + "STLB_rrip_bits", stlb_rrip_bits);
 		write_csv_scalar(csv, prefix + "STLB_compulsory_misses", ooo_cpu[cpu].STLB.stlb_compulsory_misses);
 		write_csv_scalar(csv, prefix + "STLB_non_compulsory_misses", ooo_cpu[cpu].STLB.stlb_non_compulsory_misses);
 		write_csv_scalar(csv, prefix + "STLB_non_compulsory_leaf_l2_hits", ooo_cpu[cpu].STLB.stlb_non_compulsory_leaf_l2_hits);
@@ -544,6 +546,8 @@ void record_line_history(uint64_t pte_address, CollectStats &collect_stats)
 // PAGE TABLE
 uint32_t PAGE_TABLE_LATENCY = 0, SWAP_LATENCY = 0;
 STLB_BLOCK_MODE stlb_block_mode = DEFAULT_DECOUPLED_STLB ? STLB_BLOCK_DECOUPLED : DEFAULT_STLB_BLOCK_MODE;
+STLB_REPL_POLICY stlb_repl_policy = DEFAULT_STLB_REPL_POLICY;
+uint32_t stlb_rrip_bits = DEFAULT_STLB_RRIP_BITS;
 // Runtime configuration for SAFAR Decoupled Variable-Width Sectored STLB
 // (initialized from compile-time defaults and overridable via CLI flags).
 static safar::DecoupledSTLBConfig g_decoupled_stlb_cfg;
@@ -2449,7 +2453,9 @@ int main(int argc, char** argv)
 		OPT_DECOUPLED_SECTOR_REPL,
 		OPT_DECOUPLED_RRIP_BITS,
 		OPT_DECOUPLED_SPEC_RECENCY,
-		OPT_DECOUPLED_REVERSE_MAP
+		OPT_DECOUPLED_REVERSE_MAP,
+		OPT_STLB_REPL,
+		OPT_STLB_RRIP_BITS
 	};
 
 	// check to see if knobs changed using getopt_long()
@@ -2505,6 +2511,10 @@ int main(int argc, char** argv)
 			{"decoupled_rrip_bits", required_argument, 0, OPT_DECOUPLED_RRIP_BITS},
 			{"decoupled_spec_recency", required_argument, 0, OPT_DECOUPLED_SPEC_RECENCY},
 			{"decoupled_reverse_map", required_argument, 0, OPT_DECOUPLED_REVERSE_MAP},
+			// Non-decoupled STLB replacement policy CLI options (analysis/baseline/detail/sparsity/shadow):
+			{"stlb_repl", required_argument, 0, OPT_STLB_REPL},
+			{"stlb_replacement", required_argument, 0, OPT_STLB_REPL},
+			{"stlb_rrip_bits", required_argument, 0, OPT_STLB_RRIP_BITS},
 			{0, 0, 0, 0}      
 		};
 
@@ -2709,6 +2719,28 @@ int main(int argc, char** argv)
 					return 1;
 				}
 				break;
+			case OPT_STLB_REPL: {
+				string val(optarg);
+				for (char &ch : val) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+				if (val == "lru") {
+					stlb_repl_policy = STLB_REPL_LRU;
+				} else if (val == "rrip" || val == "srrip") {
+					stlb_repl_policy = STLB_REPL_RRIP;
+				} else {
+					cerr << "Invalid --stlb_repl (expected LRU or RRIP): " << optarg << endl;
+					return 1;
+				}
+				break;
+			}
+			case OPT_STLB_RRIP_BITS: {
+				int bits = atoi(optarg);
+				if (bits < 1 || bits > 7) {
+					cerr << "Invalid --stlb_rrip_bits (expected 1..7): " << optarg << endl;
+					return 1;
+				}
+				stlb_rrip_bits = static_cast<uint32_t>(bits);
+				break;
+			}
 
 			default:
 				abort();
@@ -2751,6 +2783,8 @@ int main(int argc, char** argv)
 	cout << "stlb_latency: " << STLB_LATENCY << endl;
 	cout << "stlb_ptes_per_block: " << STLB_PTES_PER_BLOCK << endl;
 	cout << "stlb_block_mode: " << (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "analysis" : "default")))) << endl;
+	cout << "stlb_repl_policy: " << (stlb_repl_policy == STLB_REPL_RRIP ? "RRIP" : "LRU")
+	     << " (rrip_bits=" << stlb_rrip_bits << ")" << endl;
 	if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 		g_decoupled_stlb_cfg.enabled   = true;
 		g_decoupled_stlb_cfg.use_asid  = (knob_cloudsuite != 0);

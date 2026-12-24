@@ -276,6 +276,22 @@ def configure(c: configparser.ConfigParser, config_path: Path) -> list[str]:
         raise ValueError("simulator.stlb_ptes_per_block must be 1, 2, 4, or 8")
     replace_define("inc/cache.h", "STLB_PTES_PER_BLOCK", stlb_ptes)
 
+    if c.has_option("simulator", "stlb_replacement"):
+        stlb_repl = get("simulator", "stlb_replacement").lower()
+        stlb_repl_map = {
+            "lru": "STLB_REPL_LRU",
+            "rrip": "STLB_REPL_RRIP",
+            "srrip": "STLB_REPL_RRIP",
+        }
+        if stlb_repl not in stlb_repl_map:
+            raise ValueError("simulator.stlb_replacement must be LRU or RRIP")
+        replace_define("inc/cache.h", "DEFAULT_STLB_REPL_POLICY", stlb_repl_map[stlb_repl])
+    if c.has_option("simulator", "stlb_rrip_bits"):
+        stlb_rrip_bits = int(get("simulator", "stlb_rrip_bits"))
+        if stlb_rrip_bits < 1 or stlb_rrip_bits > 7:
+            raise ValueError("simulator.stlb_rrip_bits must be between 1 and 7")
+        replace_define("inc/cache.h", "DEFAULT_STLB_RRIP_BITS", str(stlb_rrip_bits))
+
     bound_val = 0
     bound_str = get("simulator", "bound").lower()
     tokens = [t.strip() for t in re.split(r"[,+\s]+", bound_str) if t.strip()]

@@ -17,6 +17,12 @@ extern uint32_t PAGE_TABLE_LATENCY, SWAP_LATENCY;
 
 enum STLB_BLOCK_MODE { STLB_BLOCK_ANALYSIS, STLB_BLOCK_DETAIL, STLB_BLOCK_SPARSITY, STLB_BLOCK_DECOUPLED };
 #define DEFAULT_STLB_BLOCK_MODE STLB_BLOCK_ANALYSIS
+// Replacement policy for non-decoupled STLB designs (analysis/baseline/P2TLB,
+// detail, sparsity, and shadow STLBs). Patched by configure_binary.py and
+// overridable at runtime via --stlb_repl and --stlb_rrip_bits.
+enum STLB_REPL_POLICY { STLB_REPL_LRU = 0, STLB_REPL_RRIP = 1 };
+#define DEFAULT_STLB_REPL_POLICY STLB_REPL_LRU
+#define DEFAULT_STLB_RRIP_BITS 2
 // Compile-time defaults for SAFAR Decoupled Variable-Width Sectored STLB
 // (patched by configure_binary.py and overridable at runtime via CLI flags).
 #define DEFAULT_DECOUPLED_STLB 0
@@ -42,7 +48,19 @@ enum PTW_LATENCY_MODE { PTW_LATENCY_NONE, PTW_LATENCY_STLB, PTW_LATENCY_L2, PTW_
 #define DEFAULT_STLB 1 // Compile-time default for knob_stlb (1 = STLB enabled, 0 = STLB disabled; patched by configure_binary.py)
 #define DEFAULT_REALISTIC_PTW 0 // Compile-time default for knob_realistic_ptw (0 = lookup PTW, 1 = realistic queue-based PTW; patched by configure_binary.py)
 extern STLB_BLOCK_MODE stlb_block_mode;
+extern STLB_REPL_POLICY stlb_repl_policy;
+extern uint32_t stlb_rrip_bits;
 extern PTW_BOUND_MODE ptw_bound_mode;
+
+// Derived SRRIP saturation bounds for non-decoupled STLB designs (1..7 bits).
+inline uint8_t stlb_rrip_max() {
+    const uint32_t bits = (stlb_rrip_bits >= 1u && stlb_rrip_bits <= 7u) ? stlb_rrip_bits : 2u;
+    return static_cast<uint8_t>((1u << bits) - 1u);
+}
+inline uint8_t stlb_rrip_insert_long() {
+    const uint8_t rmax = stlb_rrip_max();
+    return (rmax > 0u) ? static_cast<uint8_t>(rmax - 1u) : 0u;
+}
 extern PTW_LATENCY_MODE ptw_latency_mode;
 extern uint8_t knob_traffic_only_packets;
 extern uint8_t knob_stlb_oracle;
@@ -236,13 +254,14 @@ class CACHE : public MEMORY {
 			// stlb_sparsity: Stores the 3-bit offset (0..7 within 8-PTE PT block) for each sector slot
 			uint8_t entry_offset_in_block[STLB_PTES_PER_BLOCK];
 			uint32_t lru, rereference_count;
+			uint8_t rrpv;
 			uint8_t valid_mask, accessed_mask, prefilled_mask, pollution_spec_mask, demand_reused_mask;
 			uint8_t non_compulsory_hit_where; // 0 = compulsory or L1D/PWC, 2 = L2C, 3 = LLC, 4 = DRAM
 			uint8_t predicted_costly : 1;
 			uint8_t prediction_valid : 1;
 			uint8_t leaf_source; // 2: L2, 3: LLC, 4: DRAM
 			uint64_t ip;
-			STLB_BLOCK_ENTRY() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), pollution_spec_mask(0), demand_reused_mask(0), non_compulsory_hit_where(0),
+			STLB_BLOCK_ENTRY() : tag(0), lru(0), rereference_count(0), rrpv(3), valid_mask(0), accessed_mask(0), prefilled_mask(0), pollution_spec_mask(0), demand_reused_mask(0), non_compulsory_hit_where(0),
 			                     predicted_costly(0), prediction_valid(0), leaf_source(0), ip(0) {
 				for (int i = 0; i < STLB_PTES_PER_BLOCK; ++i) {
 					pte[i] = 0;
@@ -260,13 +279,14 @@ class CACHE : public MEMORY {
 			uint64_t pte[8];
 			uint8_t  entry_offset_in_block[8];
 			uint32_t lru;
+			uint8_t  rrpv;
 			uint32_t rereference_count;
 			uint8_t  valid_mask;
 			uint8_t  accessed_mask;
 			uint8_t  prefilled_mask;
 			uint8_t  roi_prefilled_mask;
 			uint8_t  non_compulsory_hit_where;
-			ShadowStlbEntry() : tag(0), lru(0), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), roi_prefilled_mask(0), non_compulsory_hit_where(0) {
+			ShadowStlbEntry() : tag(0), lru(0), rrpv(3), rereference_count(0), valid_mask(0), accessed_mask(0), prefilled_mask(0), roi_prefilled_mask(0), non_compulsory_hit_where(0) {
 				for (int i = 0; i < 8; ++i) {
 					pte[i] = 0;
 					entry_offset_in_block[i] = 0;
@@ -751,6 +771,8 @@ class CACHE : public MEMORY {
 		void stlb_block_fill(uint32_t owner_cpu, uint64_t vpn, uint64_t full_addr, uint8_t hit_where = 0, uint8_t is_non_compulsory = 0, uint64_t ip = 0);
 		void stlb_block_invalidate(uint64_t vpn, uint64_t full_addr=0);
 		void evict_stlb_block(STLB_BLOCK_ENTRY &entry);
+		uint32_t stlb_block_select_victim(uint32_t set, int invalid_way, int lru_way);
+		void stlb_block_update_repl(uint32_t set, uint32_t way, bool is_hit);
 		bool in_flush_on_end = false;
 		ResidualStats get_residual_stlb_stats() const;
 		void record_residual_stats();
@@ -829,7 +851,8 @@ class CACHE : public MEMORY {
 			 get_way(uint64_t address, uint32_t set),
 			 find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set, const BLOCK *current_set, uint64_t ip, uint64_t full_addr, uint32_t type),
 			 llc_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set, const BLOCK *current_set, uint64_t ip, uint64_t full_addr, uint32_t type),
-			 lru_victim(uint32_t cpu, uint64_t instr_id, uint32_t set, const BLOCK *current_set, uint64_t ip, uint64_t full_addr, uint32_t type);
+			 lru_victim(uint32_t cpu, uint64_t instr_id, uint32_t set, const BLOCK *current_set, uint64_t ip, uint64_t full_addr, uint32_t type),
+			 stlb_srrip_victim(uint32_t set);
 
 		int * sorted_free_distances();
 		void mark_translation_access(uint32_t set, uint32_t way, uint64_t pte_address, uint8_t ptw_level, bool rereference = true);

@@ -2038,6 +2038,7 @@ void CACHE::handle_fill()
 		for (uint32_t s = 0; s < num_sets; ++s) {
 			for (uint32_t w = 0; w < num_ways; ++w) {
 				sets[s][w].lru = w;
+				sets[s][w].rrpv = stlb_rrip_max();
 			}
 		}
 		reset_stats();
@@ -2091,9 +2092,13 @@ void CACHE::handle_fill()
 						entry.accessed_mask |= (1u << s);
 						entry.rereference_count++;
 						if (update_lru) {
-							for (uint32_t other = 0; other < num_ways; ++other)
-								if (sets[set][other].lru < entry.lru) sets[set][other].lru++;
-							entry.lru = 0;
+							if (stlb_repl_policy == STLB_REPL_RRIP) {
+								entry.rrpv = 0;
+							} else {
+								for (uint32_t other = 0; other < num_ways; ++other)
+									if (sets[set][other].lru < entry.lru) sets[set][other].lru++;
+								entry.lru = 0;
+							}
 						}
 						hits++;
 						return true;
@@ -2174,15 +2179,39 @@ void CACHE::handle_fill()
 					}
 				}
 			}
-			for (uint32_t other = 0; other < num_ways; ++other)
-				if (other != static_cast<uint32_t>(existing_way) && sets[set][other].lru < entry.lru) sets[set][other].lru++;
-			entry.lru = 0;
+			if (stlb_repl_policy == STLB_REPL_RRIP) {
+				entry.rrpv = 0;
+			} else {
+				for (uint32_t other = 0; other < num_ways; ++other)
+					if (other != static_cast<uint32_t>(existing_way) && sets[set][other].lru < entry.lru) sets[set][other].lru++;
+				entry.lru = 0;
+			}
 			return;
 		}
 
-		// Allocate a new way (invalid or LRU victim)
-		uint32_t way = (invalid_way != -1) ? static_cast<uint32_t>(invalid_way)
-		             : ((lru_way != -1) ? static_cast<uint32_t>(lru_way) : 0u);
+		// Allocate a new way (invalid or LRU/SRRIP victim)
+		uint32_t way = 0;
+		if (invalid_way != -1) {
+			way = static_cast<uint32_t>(invalid_way);
+		} else if (stlb_repl_policy == STLB_REPL_RRIP) {
+			const uint8_t rmax = stlb_rrip_max();
+			uint8_t max_rrpv = 0;
+			for (uint32_t w = 0; w < num_ways; ++w) {
+				if (sets[set][w].rrpv > max_rrpv) max_rrpv = sets[set][w].rrpv;
+			}
+			if (max_rrpv < rmax) {
+				const uint8_t delta = static_cast<uint8_t>(rmax - max_rrpv);
+				for (uint32_t w = 0; w < num_ways; ++w) {
+					const uint32_t aged = static_cast<uint32_t>(sets[set][w].rrpv) + delta;
+					sets[set][w].rrpv = (aged > rmax) ? rmax : static_cast<uint8_t>(aged);
+				}
+			}
+			for (uint32_t w = 0; w < num_ways; ++w) {
+				if (sets[set][w].rrpv == rmax) { way = w; break; }
+			}
+		} else {
+			way = (lru_way != -1) ? static_cast<uint32_t>(lru_way) : 0u;
+		}
 		ShadowStlbEntry &entry = sets[set][way];
 		if (entry.valid_mask) {
 			evict(entry);
@@ -2219,9 +2248,13 @@ void CACHE::handle_fill()
 			}
 		}
 
-		for (uint32_t other = 0; other < num_ways; ++other)
-			if (other != way && sets[set][other].lru < entry.lru) sets[set][other].lru++;
-		entry.lru = 0;
+		if (stlb_repl_policy == STLB_REPL_RRIP) {
+			entry.rrpv = stlb_rrip_insert_long();
+		} else {
+			for (uint32_t other = 0; other < num_ways; ++other)
+				if (other != way && sets[set][other].lru < entry.lru) sets[set][other].lru++;
+			entry.lru = 0;
+		}
 	}
 
 	void CACHE::ShadowStlbBlock::invalidate(uint64_t vpn)
@@ -2298,6 +2331,51 @@ void CACHE::handle_fill()
 		}
 	}
 
+	uint32_t CACHE::stlb_block_select_victim(uint32_t set, int invalid_way, int lru_way)
+	{
+		if (invalid_way != -1) {
+			return static_cast<uint32_t>(invalid_way);
+		}
+		if (stlb_repl_policy == STLB_REPL_RRIP) {
+			const uint8_t rmax = stlb_rrip_max();
+			uint8_t max_rrpv = 0;
+			for (uint32_t w = 0; w < NUM_WAY; ++w) {
+				if (stlb_block[set][w].rrpv > max_rrpv) {
+					max_rrpv = stlb_block[set][w].rrpv;
+				}
+			}
+			if (max_rrpv < rmax) {
+				const uint8_t delta = static_cast<uint8_t>(rmax - max_rrpv);
+				for (uint32_t w = 0; w < NUM_WAY; ++w) {
+					const uint32_t aged = static_cast<uint32_t>(stlb_block[set][w].rrpv) + delta;
+					stlb_block[set][w].rrpv = (aged > rmax) ? rmax : static_cast<uint8_t>(aged);
+				}
+			}
+			for (uint32_t w = 0; w < NUM_WAY; ++w) {
+				if (stlb_block[set][w].rrpv == rmax) {
+					return w;
+				}
+			}
+			return 0u;
+		}
+		return (lru_way != -1) ? static_cast<uint32_t>(lru_way) : 0u;
+	}
+
+	void CACHE::stlb_block_update_repl(uint32_t set, uint32_t way, bool is_hit)
+	{
+		STLB_BLOCK_ENTRY &entry = stlb_block[set][way];
+		if (stlb_repl_policy == STLB_REPL_RRIP) {
+			entry.rrpv = is_hit ? 0u : stlb_rrip_insert_long();
+		} else {
+			for (uint32_t other = 0; other < NUM_WAY; ++other) {
+				if (other != way && stlb_block[set][other].lru < entry.lru) {
+					stlb_block[set][other].lru++;
+				}
+			}
+			entry.lru = 0;
+		}
+	}
+
 	bool CACHE::stlb_block_lookup(uint64_t vpn, uint64_t full_addr, uint64_t *ppn, bool update_lru)
 	{
 		if (stlb_block_mode == STLB_BLOCK_SPARSITY) {
@@ -2326,9 +2404,7 @@ void CACHE::handle_fill()
 							entry.rereference_count++;
 							*ppn = entry.pte[s];
 							if (update_lru) {
-								for (uint32_t other = 0; other < NUM_WAY; ++other)
-									if (stlb_block[set][other].lru < entry.lru) stlb_block[set][other].lru++;
-								entry.lru = 0;
+								stlb_block_update_repl(set, way, /*is_hit=*/true);
 							}
 							sector_tracker.record_sector_access(set, block_vpn, 0);
 							return true;
@@ -2366,9 +2442,7 @@ void CACHE::handle_fill()
 							entry.rereference_count++;
 							*ppn = entry.pte[s];
 							if (update_lru) {
-								for (uint32_t other = 0; other < NUM_WAY; ++other)
-									if (stlb_block[set][other].lru < entry.lru) stlb_block[set][other].lru++;
-								entry.lru = 0;
+								stlb_block_update_repl(set, way, /*is_hit=*/true);
 							}
 							sector_tracker.record_sector_access(set, block_vpn, 0);
 							return true;
@@ -2467,28 +2541,18 @@ void CACHE::handle_fill()
 					entry.demand_id[target_slot] = stlb_pollution.on_demand_pte_installed(evicted_victims);
 				}
 
-				// Update LRU for existing block
-				for (uint32_t other = 0; other < NUM_WAY; ++other) {
-					if (other != (uint32_t)existing_way && stlb_block[set][other].lru < entry.lru) {
-						stlb_block[set][other].lru++;
-					}
-				}
-				entry.lru = 0;
+				// Update replacement state for existing block (sector hit -> promote)
+				stlb_block_update_repl(set, static_cast<uint32_t>(existing_way), /*is_hit=*/true);
 				sector_tracker.record_sector_access(set, block_vpn, hit_where);
 				return;
 			}
 
 			// CASE B: Block does NOT exist in STLB -> Select way for new entry
-			uint32_t way = NUM_WAY;
+			uint32_t way = stlb_block_select_victim(set, invalid_way, lru_way);
 			if (invalid_way != -1) {
 				stlb_sparsity_invalid_way_count++;
-				way = invalid_way;
-			} else if (lru_way != -1) {
-				stlb_sparsity_lru_way_count++;
-				way = lru_way;
 			} else {
 				stlb_sparsity_lru_way_count++;
-				way = 0;
 			}
 
 			STLB_BLOCK_ENTRY &entry = stlb_block[set][way];
@@ -2682,9 +2746,7 @@ void CACHE::handle_fill()
 				}
 			}
 
-			for (uint32_t other = 0; other < NUM_WAY; ++other)
-				if (other != way && stlb_block[set][other].lru < entry.lru) stlb_block[set][other].lru++;
-			entry.lru = 0;
+			stlb_block_update_repl(set, way, /*is_hit=*/false);
 			sector_tracker.record_sector_access(set, block_vpn, hit_where);
 			return;
 		}
@@ -2711,16 +2773,9 @@ void CACHE::handle_fill()
 			}
 		}
 
-		uint32_t way = NUM_WAY;
-		if (existing_way != -1) {
-			way = existing_way;
-		} else if (invalid_way != -1) {
-			way = invalid_way;
-		} else if (lru_way != -1) {
-			way = lru_way;
-		} else {
-			way = 0;
-		}
+		uint32_t way = (existing_way != -1)
+		                   ? static_cast<uint32_t>(existing_way)
+		                   : stlb_block_select_victim(set, invalid_way, lru_way);
 
 		STLB_BLOCK_ENTRY &entry = stlb_block[set][way];
 		const bool replacing = entry.valid_mask && entry.tag != block_vpn;
@@ -2829,9 +2884,7 @@ void CACHE::handle_fill()
 			}
 		}
 
-		for (uint32_t other = 0; other < NUM_WAY; ++other)
-			if (other != way && stlb_block[set][other].lru < entry.lru) stlb_block[set][other].lru++;
-		entry.lru = 0;
+		stlb_block_update_repl(set, way, /*is_hit=*/(existing_way != -1));
 		sector_tracker.record_sector_access(set, block_vpn, hit_where);
 	}
 
@@ -3761,6 +3814,9 @@ void CACHE::handle_fill()
 					block[set][way].prefetch = 1;
 					block[set][way].used = 0;
 					block[set][way].stlb_poll_spec = 1;
+					if (stlb_repl_policy == STLB_REPL_RRIP) {
+						block[set][way].rrpv = stlb_rrip_max();
+					}
 					block[set][way].stlb_poll_demand_id = 0;
 					block[set][way].stlb_poll_demand_reused = 0;
 
