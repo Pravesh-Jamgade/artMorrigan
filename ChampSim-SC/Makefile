@@ -40,7 +40,7 @@ else
 	CFlags += -std=gnu99
 endif
 
-.phony: all clean distclean test-decoupled-stlb
+.phony: all clean distclean test-decoupled-stlb test-seznec-stlb
 
 
 all: $(binDir)/$(app)
@@ -51,6 +51,13 @@ test-decoupled-stlb: tests/test_decoupled_stlb.cc src/decoupled_stlb.cc inc/deco
 	@$(CXX) -Wall -Wextra -O2 -g -std=c++11 -Iinc tests/test_decoupled_stlb.cc src/decoupled_stlb.cc -o $(binDir)/test_decoupled_stlb
 	@echo "Running Decoupled STLB unit tests..."
 	@$(binDir)/test_decoupled_stlb
+
+test-seznec-stlb: tests/test_seznec_stlb.cc src/seznec_decoupled_stlb.cc inc/seznec_decoupled_stlb.h inc/decoupled_stlb.h
+	@mkdir -p $(binDir)
+	@echo "Building Seznec (N, P)-Decoupled STLB standalone unit tests..."
+	@$(CXX) -Wall -Wextra -O2 -g -std=c++11 -Iinc tests/test_seznec_stlb.cc src/seznec_decoupled_stlb.cc -o $(binDir)/test_seznec_stlb
+	@echo "Running Seznec (N, P)-Decoupled STLB unit tests..."
+	@$(binDir)/test_seznec_stlb
 
 $(binDir)/$(app): buildrepo $(objects)
 	@mkdir -p `dirname $@`

@@ -265,10 +265,11 @@ def configure(c: configparser.ConfigParser, config_path: Path) -> list[str]:
         "detail": "STLB_BLOCK_DETAIL",
         "sparsity": "STLB_BLOCK_SPARSITY",
         "decoupled": "STLB_BLOCK_DECOUPLED",
+        "seznec": "STLB_BLOCK_SEZNEC",
     }
     stlb_mode = get("simulator", "stlb_mode").lower()
     if stlb_mode not in stlb_modes:
-        raise ValueError("simulator.stlb_mode must be analysis, detail, sparsity, or decoupled")
+        raise ValueError("simulator.stlb_mode must be analysis, detail, sparsity, decoupled, or seznec")
     replace_define("inc/cache.h", "DEFAULT_STLB_BLOCK_MODE", stlb_modes[stlb_mode])
 
     stlb_ptes = get("simulator", "stlb_ptes_per_block")
@@ -369,6 +370,23 @@ def configure(c: configparser.ConfigParser, config_path: Path) -> list[str]:
             replace_define("inc/cache.h", "DEFAULT_DECOUPLED_RRIP_BITS", get("decoupled_stlb", "rrip_bits"))
         replace_define("inc/cache.h", "DEFAULT_DECOUPLED_SPEC_RECENCY", f'"{get("decoupled_stlb", "speculative_recency")}"')
         replace_define("inc/cache.h", "DEFAULT_DECOUPLED_REVERSE_MAP", f'"{get("decoupled_stlb", "reverse_mapping")}"')
+
+    # Seznec (N, P)-Decoupled Sectored STLB compile-time defaults (ISCA 1994)
+    if c.has_section("seznec_stlb"):
+        sez_en_raw = get("seznec_stlb", "enabled").lower()
+        sez_en = "1" if (sez_en_raw in {"1", "true", "yes", "on"} or stlb_mode == "seznec") else "0"
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_STLB", sez_en)
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_SETS", get("seznec_stlb", "sets"))
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_TAG_WAYS", get("seznec_stlb", "tag_ways"))
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_DATA_WAYS_PER_OFFSET", get("seznec_stlb", "data_ways_per_offset"))
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_SECTOR_WIDTH", get("seznec_stlb", "sector_width"))
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_INIT_WIDTH", get("seznec_stlb", "initial_insertion_width"))
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_STLB_LATENCY", get("seznec_stlb", "lookup_latency"))
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_TAG_REPL", f'"{get("seznec_stlb", "tag_replacement")}"')
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_DATA_REPL", f'"{get("seznec_stlb", "data_replacement")}"')
+        if c.has_option("seznec_stlb", "rrip_bits"):
+            replace_define("inc/cache.h", "DEFAULT_SEZNEC_RRIP_BITS", get("seznec_stlb", "rrip_bits"))
+        replace_define("inc/cache.h", "DEFAULT_SEZNEC_SPEC_RECENCY", f'"{get("seznec_stlb", "speculative_recency")}"')
 
     cache_macros = {
         "STLB_SET": "stlb_sets", "STLB_WAY": "stlb_assoc", "STLB_LATENCY": "stlb_latency",

@@ -127,7 +127,7 @@ void write_csv_stats()
 				write_csv_vector(csv, key + "_footprint", cache_labels, level->footprint[type]);
 			}
 		const string stlb_key_prefix = (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "SHADOW_STLB" : "STLB");
-		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "_decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "_sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "_detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "" : "_default"))));
+		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_SEZNEC ? "_seznec" : (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "_decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "_sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "_detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "" : "_default")))));
 		write_csv_scalar(csv, prefix + stlb_key_prefix + "_hits" + stlb_suffix, ooo_cpu[cpu].STLB.stlb_block_hits);
 		write_csv_scalar(csv, prefix + stlb_key_prefix + "_misses" + stlb_suffix, ooo_cpu[cpu].STLB.stlb_block_misses);
 		string stlb_mode_prefix = "STLB";
@@ -135,6 +135,7 @@ void write_csv_stats()
 		else if (stlb_block_mode == STLB_BLOCK_SPARSITY) stlb_mode_prefix = "STLB_SPARSITY";
 		else if (stlb_block_mode == STLB_BLOCK_DETAIL) stlb_mode_prefix = "STLB_DETAIL";
 		else if (stlb_block_mode == STLB_BLOCK_DECOUPLED) stlb_mode_prefix = "STLB_DECOUPLED";
+		else if (stlb_block_mode == STLB_BLOCK_SEZNEC) stlb_mode_prefix = "STLB_SEZNEC";
 		
 		write_csv_vector(csv, prefix + stlb_mode_prefix + "_rrc" + stlb_suffix, rrc_labels, ooo_cpu[cpu].STLB.shadow_stlb_rrc);
 		write_csv_scalar(csv, prefix + stlb_mode_prefix + "_block_footprint_evictions", ooo_cpu[cpu].STLB.stlb_block_evictions);
@@ -189,6 +190,9 @@ void write_csv_stats()
 		}
 		if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 			ooo_cpu[cpu].STLB.decoupled_stlb.print_csv_stats(csv, cpu);
+		}
+		if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+			ooo_cpu[cpu].STLB.seznec_stlb.print_csv_stats(csv, cpu);
 		}
 		if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
 			write_csv_scalar(csv, prefix + "SHADOW_STLB_prefilled_ptes_total", ooo_cpu[cpu].STLB.shadow_stlb_prefilled_ptes_total);
@@ -262,10 +266,12 @@ void write_csv_stats()
 				}
 			}
 		}
-		// Unified cross-design STLB pollution metrics (all STLB designs: baseline/P2TLB, detail, sparsity, decoupled)
+		// Unified cross-design STLB pollution metrics (all STLB designs: baseline/P2TLB, detail, sparsity, decoupled, seznec)
 		{
 			if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 				ooo_cpu[cpu].STLB.stlb_pollution.sync_from_decoupled(ooo_cpu[cpu].STLB.decoupled_stlb.stats());
+			} else if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+				ooo_cpu[cpu].STLB.stlb_pollution.sync_from_seznec(ooo_cpu[cpu].STLB.seznec_stlb.stats());
 			}
 			const auto &pol = ooo_cpu[cpu].STLB.stlb_pollution;
 			const double induced_pct = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.induced_pollution_misses / pol.eval_misses);
@@ -545,13 +551,16 @@ void record_line_history(uint64_t pte_address, CollectStats &collect_stats)
 
 // PAGE TABLE
 uint32_t PAGE_TABLE_LATENCY = 0, SWAP_LATENCY = 0;
-STLB_BLOCK_MODE stlb_block_mode = DEFAULT_DECOUPLED_STLB ? STLB_BLOCK_DECOUPLED : DEFAULT_STLB_BLOCK_MODE;
+STLB_BLOCK_MODE stlb_block_mode = DEFAULT_DECOUPLED_STLB ? STLB_BLOCK_DECOUPLED : (DEFAULT_SEZNEC_STLB ? STLB_BLOCK_SEZNEC : DEFAULT_STLB_BLOCK_MODE);
 STLB_REPL_POLICY stlb_repl_policy = DEFAULT_STLB_REPL_POLICY;
 uint32_t stlb_rrip_bits = DEFAULT_STLB_RRIP_BITS;
 // Runtime configuration for SAFAR Decoupled Variable-Width Sectored STLB
 // (initialized from compile-time defaults and overridable via CLI flags).
 static safar::DecoupledSTLBConfig g_decoupled_stlb_cfg;
 static bool g_decoupled_latency_override = false;
+// Runtime configuration for Seznec (N, P)-Decoupled Sectored STLB (ISCA 1994)
+static seznec::SeznecSTLBConfig g_seznec_stlb_cfg;
+static bool g_seznec_latency_override = false;
 PTW_BOUND_MODE ptw_bound_mode = DEFAULT_PTW_BOUND_MODE;
 PTW_LATENCY_MODE ptw_latency_mode = DEFAULT_PTW_LATENCY_MODE;
 queue <uint64_t > page_queue;
@@ -623,7 +632,7 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 	cout << cache->NAME;
 	cout << " AVERAGE MISS LATENCY: " << (1.0*(cache->total_miss_latency))/TOTAL_MISS << " cycles" << endl;
 	if (cache->NAME == "STLB") {
-		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : "default")));
+		const string stlb_suffix = (stlb_block_mode == STLB_BLOCK_SEZNEC ? "seznec" : (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : "default"))));
 		if (stlb_block_mode == STLB_BLOCK_ANALYSIS)
 			cout << "SHADOW STLB BLOCK HITS: " << cache->stlb_block_hits << " SHADOW STLB BLOCK MISSES: " << cache->stlb_block_misses << endl;
 		else
@@ -680,6 +689,9 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 		if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 			cache->decoupled_stlb.print_stats(cout, cpu);
 		}
+		if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+			cache->seznec_stlb.print_stats(cout, cpu);
+		}
 		if (stlb_block_mode == STLB_BLOCK_ANALYSIS) {
 			cout << "SHADOW STLB PREFILLED PTES TOTAL: " << cache->shadow_stlb_prefilled_ptes_total << endl;
 			cout << "SHADOW STLB PREFILLED PTES HIT: " << cache->shadow_stlb_prefilled_ptes_hit << endl;
@@ -723,6 +735,8 @@ void print_roi_stats(uint32_t cpu, CACHE *cache)
 		{
 			if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 				cache->stlb_pollution.sync_from_decoupled(cache->decoupled_stlb.stats());
+			} else if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+				cache->stlb_pollution.sync_from_seznec(cache->seznec_stlb.stats());
 			}
 			const auto &pol = cache->stlb_pollution;
 			const double induced_pct = (pol.eval_misses == 0) ? 0.0 : (100.0 * pol.induced_pollution_misses / pol.eval_misses);
@@ -1032,6 +1046,9 @@ void reset_cache_stats(uint32_t cpu, CACHE *cache)
 		}
 		if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 			cache->decoupled_stlb.reset_stats(current_core_cycle[cpu]);
+		}
+		if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+			cache->seznec_stlb.reset_stats(current_core_cycle[cpu]);
 		}
 
 		cache->bpbp[0] = 0;
@@ -2441,6 +2458,25 @@ int main(int argc, char** argv)
 	g_decoupled_stlb_cfg.enable_debug_validation = false;
 #endif
 
+	// Populate Seznec (N, P)-Decoupled STLB configuration from compile-time defaults.
+	g_seznec_stlb_cfg.enabled                 = (stlb_block_mode == STLB_BLOCK_SEZNEC);
+	g_seznec_stlb_cfg.vpn_bits                = (48u > LOG2_PAGE_SIZE) ? (48u - LOG2_PAGE_SIZE) : 36u;
+	g_seznec_stlb_cfg.num_sets                = DEFAULT_SEZNEC_SETS;
+	g_seznec_stlb_cfg.num_tag_ways            = DEFAULT_SEZNEC_TAG_WAYS;
+	g_seznec_stlb_cfg.data_ways_per_offset    = DEFAULT_SEZNEC_DATA_WAYS_PER_OFFSET;
+	g_seznec_stlb_cfg.sector_width            = DEFAULT_SEZNEC_SECTOR_WIDTH;
+	g_seznec_stlb_cfg.initial_insertion_width = DEFAULT_SEZNEC_INIT_WIDTH;
+	g_seznec_stlb_cfg.lookup_latency          = DEFAULT_SEZNEC_STLB_LATENCY;
+	g_seznec_stlb_cfg.rrip_bits               = DEFAULT_SEZNEC_RRIP_BITS;
+	seznec::parse_repl_policy(DEFAULT_SEZNEC_TAG_REPL, g_seznec_stlb_cfg.tag_replacement);
+	seznec::parse_repl_policy(DEFAULT_SEZNEC_DATA_REPL, g_seznec_stlb_cfg.data_replacement);
+	safar::parse_spec_insert_policy(DEFAULT_SEZNEC_SPEC_RECENCY, g_seznec_stlb_cfg.spec_insert_policy);
+#ifdef SANITY_CHECK
+	g_seznec_stlb_cfg.enable_debug_validation = true;
+#else
+	g_seznec_stlb_cfg.enable_debug_validation = false;
+#endif
+
 	enum DecoupledOptCodes {
 		OPT_DECOUPLED_ENABLE = 1000,
 		OPT_DECOUPLED_SETS,
@@ -2455,7 +2491,18 @@ int main(int argc, char** argv)
 		OPT_DECOUPLED_SPEC_RECENCY,
 		OPT_DECOUPLED_REVERSE_MAP,
 		OPT_STLB_REPL,
-		OPT_STLB_RRIP_BITS
+		OPT_STLB_RRIP_BITS,
+		OPT_SEZNEC_ENABLE,
+		OPT_SEZNEC_SETS,
+		OPT_SEZNEC_TAG_WAYS,
+		OPT_SEZNEC_DATA_WAYS_PER_OFFSET,
+		OPT_SEZNEC_SECTOR_WIDTH,
+		OPT_SEZNEC_INIT_WIDTH,
+		OPT_SEZNEC_LATENCY,
+		OPT_SEZNEC_TAG_REPL,
+		OPT_SEZNEC_DATA_REPL,
+		OPT_SEZNEC_RRIP_BITS,
+		OPT_SEZNEC_SPEC_RECENCY
 	};
 
 	// check to see if knobs changed using getopt_long()
@@ -2515,6 +2562,18 @@ int main(int argc, char** argv)
 			{"stlb_repl", required_argument, 0, OPT_STLB_REPL},
 			{"stlb_replacement", required_argument, 0, OPT_STLB_REPL},
 			{"stlb_rrip_bits", required_argument, 0, OPT_STLB_RRIP_BITS},
+			// Seznec (N, P)-Decoupled Sectored STLB CLI options:
+			{"seznec_stlb", optional_argument, 0, OPT_SEZNEC_ENABLE},
+			{"seznec_sets", required_argument, 0, OPT_SEZNEC_SETS},
+			{"seznec_tag_ways", required_argument, 0, OPT_SEZNEC_TAG_WAYS},
+			{"seznec_data_ways_per_offset", required_argument, 0, OPT_SEZNEC_DATA_WAYS_PER_OFFSET},
+			{"seznec_sector_width", required_argument, 0, OPT_SEZNEC_SECTOR_WIDTH},
+			{"seznec_init_width", required_argument, 0, OPT_SEZNEC_INIT_WIDTH},
+			{"seznec_stlb_latency", required_argument, 0, OPT_SEZNEC_LATENCY},
+			{"seznec_tag_repl", required_argument, 0, OPT_SEZNEC_TAG_REPL},
+			{"seznec_data_repl", required_argument, 0, OPT_SEZNEC_DATA_REPL},
+			{"seznec_rrip_bits", required_argument, 0, OPT_SEZNEC_RRIP_BITS},
+			{"seznec_spec_recency", required_argument, 0, OPT_SEZNEC_SPEC_RECENCY},
 			{0, 0, 0, 0}      
 		};
 
@@ -2558,8 +2617,11 @@ int main(int argc, char** argv)
 				else if (strcmp(optarg, "decoupled") == 0) {
 					stlb_block_mode = STLB_BLOCK_DECOUPLED;
 					g_decoupled_stlb_cfg.enabled = true;
+				} else if (strcmp(optarg, "seznec") == 0) {
+					stlb_block_mode = STLB_BLOCK_SEZNEC;
+					g_seznec_stlb_cfg.enabled = true;
 				} else {
-					cerr << "Invalid --stlb_mode (expected analysis, detail, sparsity, or decoupled): " << optarg << endl;
+					cerr << "Invalid --stlb_mode (expected analysis, detail, sparsity, decoupled, or seznec): " << optarg << endl;
 					return 1;
 				}
 				break;
@@ -2741,6 +2803,58 @@ int main(int argc, char** argv)
 				stlb_rrip_bits = static_cast<uint32_t>(bits);
 				break;
 			}
+			case OPT_SEZNEC_ENABLE: {
+				bool en = true;
+				if (optarg != NULL) {
+					en = (atoi(optarg) != 0);
+				} else if (optind < argc && argv[optind] && argv[optind][0] != '-') {
+					en = (atoi(argv[optind++]) != 0);
+				}
+				g_seznec_stlb_cfg.enabled = en;
+				if (en) stlb_block_mode = STLB_BLOCK_SEZNEC;
+				else if (stlb_block_mode == STLB_BLOCK_SEZNEC) stlb_block_mode = DEFAULT_STLB_BLOCK_MODE;
+				break;
+			}
+			case OPT_SEZNEC_SETS:
+				g_seznec_stlb_cfg.num_sets = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_SEZNEC_TAG_WAYS:
+				g_seznec_stlb_cfg.num_tag_ways = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_SEZNEC_DATA_WAYS_PER_OFFSET:
+				g_seznec_stlb_cfg.data_ways_per_offset = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_SEZNEC_SECTOR_WIDTH:
+				g_seznec_stlb_cfg.sector_width = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_SEZNEC_INIT_WIDTH:
+				g_seznec_stlb_cfg.initial_insertion_width = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_SEZNEC_LATENCY:
+				g_seznec_stlb_cfg.lookup_latency = static_cast<uint32_t>(atoi(optarg));
+				g_seznec_latency_override = true;
+				break;
+			case OPT_SEZNEC_TAG_REPL:
+				if (!seznec::parse_repl_policy(optarg, g_seznec_stlb_cfg.tag_replacement)) {
+					cerr << "Invalid --seznec_tag_repl (expected LRU or RRIP): " << optarg << endl;
+					return 1;
+				}
+				break;
+			case OPT_SEZNEC_DATA_REPL:
+				if (!seznec::parse_repl_policy(optarg, g_seznec_stlb_cfg.data_replacement)) {
+					cerr << "Invalid --seznec_data_repl (expected LRU or RRIP): " << optarg << endl;
+					return 1;
+				}
+				break;
+			case OPT_SEZNEC_RRIP_BITS:
+				g_seznec_stlb_cfg.rrip_bits = static_cast<uint32_t>(atoi(optarg));
+				break;
+			case OPT_SEZNEC_SPEC_RECENCY:
+				if (!safar::parse_spec_insert_policy(optarg, g_seznec_stlb_cfg.spec_insert_policy)) {
+					cerr << "Invalid --seznec_spec_recency (expected DEMAND_MRU, BELOW_DEMAND, or LRU_PRIORITY): " << optarg << endl;
+					return 1;
+				}
+				break;
 
 			default:
 				abort();
@@ -2782,7 +2896,7 @@ int main(int argc, char** argv)
 	cout << "stlb_way: " << STLB_WAY << endl;
 	cout << "stlb_latency: " << STLB_LATENCY << endl;
 	cout << "stlb_ptes_per_block: " << STLB_PTES_PER_BLOCK << endl;
-	cout << "stlb_block_mode: " << (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "analysis" : "default")))) << endl;
+	cout << "stlb_block_mode: " << (stlb_block_mode == STLB_BLOCK_SEZNEC ? "seznec" : (stlb_block_mode == STLB_BLOCK_DECOUPLED ? "decoupled" : (stlb_block_mode == STLB_BLOCK_SPARSITY ? "sparsity" : (stlb_block_mode == STLB_BLOCK_DETAIL ? "detail" : (stlb_block_mode == STLB_BLOCK_ANALYSIS ? "analysis" : "default"))))) << endl;
 	cout << "stlb_repl_policy: " << (stlb_repl_policy == STLB_REPL_RRIP ? "RRIP" : "LRU")
 	     << " (rrip_bits=" << stlb_rrip_bits << ")" << endl;
 	if (stlb_block_mode == STLB_BLOCK_DECOUPLED) {
@@ -2805,6 +2919,26 @@ int main(int argc, char** argv)
 		     << ", sector_repl=" << safar::to_string(g_decoupled_stlb_cfg.sector_replacement)
 		     << ", spec_recency=" << safar::to_string(g_decoupled_stlb_cfg.spec_insert_policy)
 		     << ", reverse_map=" << safar::to_string(g_decoupled_stlb_cfg.reverse_mapping) << ")" << endl;
+	}
+	if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+		g_seznec_stlb_cfg.enabled   = true;
+		g_seznec_stlb_cfg.use_asid  = (knob_cloudsuite != 0);
+		g_seznec_stlb_cfg.asid_bits = knob_cloudsuite ? 9u : 0u;
+		string cfg_err;
+		if (!g_seznec_stlb_cfg.validate(&cfg_err)) {
+			cerr << "[ERROR] Invalid Seznec STLB config: " << cfg_err << endl;
+			return 1;
+		}
+		cout << "seznec_stlb: 1"
+		     << " (sets=" << g_seznec_stlb_cfg.num_sets
+		     << ", tag_ways=" << g_seznec_stlb_cfg.num_tag_ways
+		     << ", data_ways_per_offset=" << g_seznec_stlb_cfg.data_ways_per_offset
+		     << ", sector_width=" << g_seznec_stlb_cfg.sector_width
+		     << ", init_width=" << g_seznec_stlb_cfg.initial_insertion_width
+		     << ", lookup_latency=" << g_seznec_stlb_cfg.lookup_latency
+		     << ", tag_repl=" << seznec::to_string(g_seznec_stlb_cfg.tag_replacement)
+		     << ", data_repl=" << seznec::to_string(g_seznec_stlb_cfg.data_replacement)
+		     << ", rrip_bits=" << g_seznec_stlb_cfg.rrip_bits << ")" << endl;
 	}
 	string bound_str = "none";
 	if ((ptw_bound_mode & PTW_BOUND_DRAM) && (ptw_bound_mode & PTW_BOUND_LLC))
@@ -3020,6 +3154,12 @@ int main(int argc, char** argv)
 			ooo_cpu[i].STLB.decoupled_stlb.init(g_decoupled_stlb_cfg);
 			if (g_decoupled_latency_override || DEFAULT_DECOUPLED_STLB_LATENCY != STLB_LATENCY) {
 				ooo_cpu[i].STLB.LATENCY = g_decoupled_stlb_cfg.lookup_latency;
+			}
+		}
+		if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+			ooo_cpu[i].STLB.seznec_stlb.init(g_seznec_stlb_cfg);
+			if (g_seznec_latency_override || DEFAULT_SEZNEC_STLB_LATENCY != STLB_LATENCY) {
+				ooo_cpu[i].STLB.LATENCY = g_seznec_stlb_cfg.lookup_latency;
 			}
 		}
 		ooo_cpu[i].STLB.init_stlb_pollution();

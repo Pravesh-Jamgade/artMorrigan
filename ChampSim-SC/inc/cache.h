@@ -4,6 +4,7 @@
 #include "memory_class.h"
 #include "lamp.h"
 #include "decoupled_stlb.h"
+#include "seznec_decoupled_stlb.h"
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -15,7 +16,7 @@ extern UNCORE uncore;
 // PAGE
 extern uint32_t PAGE_TABLE_LATENCY, SWAP_LATENCY;
 
-enum STLB_BLOCK_MODE { STLB_BLOCK_ANALYSIS, STLB_BLOCK_DETAIL, STLB_BLOCK_SPARSITY, STLB_BLOCK_DECOUPLED };
+enum STLB_BLOCK_MODE { STLB_BLOCK_ANALYSIS, STLB_BLOCK_DETAIL, STLB_BLOCK_SPARSITY, STLB_BLOCK_DECOUPLED, STLB_BLOCK_SEZNEC };
 #define DEFAULT_STLB_BLOCK_MODE STLB_BLOCK_ANALYSIS
 // Replacement policy for non-decoupled STLB designs (analysis/baseline/P2TLB,
 // detail, sparsity, and shadow STLBs). Patched by configure_binary.py and
@@ -37,6 +38,19 @@ enum STLB_REPL_POLICY { STLB_REPL_LRU = 0, STLB_REPL_RRIP = 1 };
 #define DEFAULT_DECOUPLED_RRIP_BITS 2
 #define DEFAULT_DECOUPLED_SPEC_RECENCY "BELOW_DEMAND"
 #define DEFAULT_DECOUPLED_REVERSE_MAP "bitmap_scan"
+// Compile-time defaults for Seznec (N, P)-Decoupled Sectored STLB (ISCA 1994)
+// (patched by configure_binary.py and overridable at runtime via CLI flags).
+#define DEFAULT_SEZNEC_STLB 0
+#define DEFAULT_SEZNEC_SETS 128
+#define DEFAULT_SEZNEC_TAG_WAYS 6
+#define DEFAULT_SEZNEC_DATA_WAYS_PER_OFFSET 3
+#define DEFAULT_SEZNEC_SECTOR_WIDTH 4
+#define DEFAULT_SEZNEC_INIT_WIDTH 1
+#define DEFAULT_SEZNEC_STLB_LATENCY STLB_LATENCY
+#define DEFAULT_SEZNEC_TAG_REPL "LRU"
+#define DEFAULT_SEZNEC_DATA_REPL "LRU"
+#define DEFAULT_SEZNEC_RRIP_BITS 2
+#define DEFAULT_SEZNEC_SPEC_RECENCY "BELOW_DEMAND"
 enum PTW_BOUND_MODE { PTW_BOUND_NONE = 0, PTW_BOUND_DRAM = 1, PTW_BOUND_LLC = 2, PTW_BOUND_ALL = 3 };
 enum PTW_LATENCY_MODE { PTW_LATENCY_NONE, PTW_LATENCY_STLB, PTW_LATENCY_L2, PTW_LATENCY_L2_LLC };
 #define DEFAULT_PTW_BOUND_MODE PTW_BOUND_NONE
@@ -402,6 +416,7 @@ class CACHE : public MEMORY {
 			void on_demand_pte_evicted(uint64_t demand_id, bool was_reused);
 			void on_demand_pte_invalidated(uint64_t demand_id);
 			void sync_from_decoupled(const safar::DecoupledSTLBStats &ds);
+			void sync_from_seznec(const seznec::SeznecSTLBStats &ss);
 
 		private:
 			inline uint32_t ref_set_index(uint64_t key) const {
@@ -415,6 +430,8 @@ class CACHE : public MEMORY {
 
 		// SAFAR Decoupled Variable-Width Sectored STLB (active when stlb_block_mode == STLB_BLOCK_DECOUPLED).
 		safar::DecoupledSTLB decoupled_stlb;
+		// Seznec (N, P)-Decoupled Sectored STLB (active when stlb_block_mode == STLB_BLOCK_SEZNEC).
+		seznec::SeznecDecoupledSTLB seznec_stlb;
 		void extract_stlb_vpn_and_asid(const PACKET *packet, uint64_t &vpn, uint16_t &asid) const;
 		uint32_t cpu;
 		const string NAME;

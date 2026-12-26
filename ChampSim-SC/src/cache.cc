@@ -962,6 +962,15 @@ void CACHE::handle_fill()
 							stlb_block_hits++;
 							RQ.entry[index].data = resp.ppn;
 						}
+						if (stlb_block_mode == STLB_BLOCK_SEZNEC && !knob_stlb_oracle) {
+							uint64_t hit_vpn = 0;
+							uint16_t hit_asid = 0;
+							extract_stlb_vpn_and_asid(&RQ.entry[index], hit_vpn, hit_asid);
+							const seznec::SeznecLookupResponse resp = seznec_stlb.lookup(hit_vpn, hit_asid, current_core_cycle[read_cpu]);
+							assert(resp.result == seznec::LookupResult::PTE_HIT);
+							stlb_block_hits++;
+							RQ.entry[index].data = resp.ppn;
+						}
 						if (stlb_block_mode == STLB_BLOCK_ANALYSIS && !knob_stlb_oracle) {
 							if (block[set][way].stlb_poll_spec) {
 								stlb_pollution.record_spec_pte_hit();
@@ -974,10 +983,10 @@ void CACHE::handle_fill()
 						}
 						stlb_pollution.on_demand_access(RQ.entry[index].address, /*eval_hit=*/true);
 
-						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && stlb_block_mode != STLB_BLOCK_DECOUPLED && !knob_stlb_oracle)
+						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && stlb_block_mode != STLB_BLOCK_DECOUPLED && stlb_block_mode != STLB_BLOCK_SEZNEC && !knob_stlb_oracle)
 							RQ.entry[index].data = block[set][way].data;
 
-						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && stlb_block_mode != STLB_BLOCK_DECOUPLED && !knob_stlb_oracle && current_core_cycle[read_cpu] < block[set][way].stalls)
+						if (stlb_block_mode != STLB_BLOCK_DETAIL && stlb_block_mode != STLB_BLOCK_SPARSITY && stlb_block_mode != STLB_BLOCK_DECOUPLED && stlb_block_mode != STLB_BLOCK_SEZNEC && !knob_stlb_oracle && current_core_cycle[read_cpu] < block[set][way].stalls)
 							add_stall_prefetch(block[set][way].stalls-current_core_cycle[read_cpu], read_cpu);
 					}
 					else if (cache_type == IS_L1I) {
@@ -1310,6 +1319,14 @@ void CACHE::handle_fill()
 							extract_stlb_vpn_and_asid(&RQ.entry[index], miss_vpn, miss_asid);
 							const safar::LookupResponse resp = decoupled_stlb.lookup(miss_vpn, miss_asid, current_core_cycle[read_cpu]);
 							assert(resp.result != safar::LookupResult::PTE_HIT);
+							stlb_block_misses++;
+						}
+						if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_SEZNEC && !knob_stlb_oracle) {
+							uint64_t miss_vpn = 0;
+							uint16_t miss_asid = 0;
+							extract_stlb_vpn_and_asid(&RQ.entry[index], miss_vpn, miss_asid);
+							const seznec::SeznecLookupResponse resp = seznec_stlb.lookup(miss_vpn, miss_asid, current_core_cycle[read_cpu]);
+							assert(resp.result != seznec::LookupResult::PTE_HIT);
 							stlb_block_misses++;
 						}
 						if (cache_type == IS_STLB) {
@@ -1700,6 +1717,9 @@ void CACHE::handle_fill()
 		if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_DECOUPLED) {
 			decoupled_stlb.flush_all(current_core_cycle[cpu]);
 		}
+		if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_SEZNEC) {
+			seznec_stlb.flush_all(current_core_cycle[cpu]);
+		}
 	}
 
 	void CACHE::mark_translation_access(uint32_t set, uint32_t way, uint64_t pte_address, uint8_t ptw_level, bool rereference)
@@ -2005,6 +2025,15 @@ void CACHE::handle_fill()
 		dead_entry_pollution_misses = ds.dead_entry_pollution_misses;
 	}
 
+	void CACHE::StlbPollutionTracker::sync_from_seznec(const seznec::SeznecSTLBStats &ss)
+	{
+		direct_spec_displacements   = ss.spec_displaced_ptes;
+		direct_pollution_misses     = ss.direct_pollution_misses;
+		spec_ptes_inserted          = ss.spec_ptes_inserted;
+		spec_ptes_hit               = ss.spec_ptes_hit;
+		spec_ptes_evicted_unused    = ss.spec_ptes_evicted_unused;
+	}
+
 	void CACHE::init_stlb_pollution()
 	{
 		uint32_t ref_sets_cnt = NUM_SET;
@@ -2024,6 +2053,18 @@ void CACHE::handle_fill()
 			} else {
 				ref_sets_cnt = decoupled_stlb.config().num_sets;
 				ref_ways_cnt = decoupled_stlb.config().num_data_ways;
+			}
+		} else if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+			const uint32_t total_ptes = seznec_stlb.config().total_pte_capacity();
+			if (total_ptes == NUM_SET * NUM_WAY) {
+				ref_sets_cnt = NUM_SET;
+				ref_ways_cnt = NUM_WAY;
+			} else if (NUM_WAY > 0 && (total_ptes % NUM_WAY) == 0) {
+				ref_sets_cnt = total_ptes / NUM_WAY;
+				ref_ways_cnt = NUM_WAY;
+			} else {
+				ref_sets_cnt = seznec_stlb.config().num_sets;
+				ref_ways_cnt = seznec_stlb.config().total_data_ways_per_set();
 			}
 		}
 		stlb_pollution.init(ref_sets_cnt, ref_ways_cnt);
@@ -3117,6 +3158,22 @@ void CACHE::handle_fill()
 				};
 				decoupled_stlb.fill(vpn, packet->data, asid, src, current_core_cycle[fill_cpu], neighbor_cb, 0);
 				return;
+			} else if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+				// Seznec (N, P)-Decoupled Sectored STLB fill path:
+				uint64_t vpn = 0;
+				uint16_t asid = 0;
+				extract_stlb_vpn_and_asid(packet, vpn, asid);
+				const uint32_t fill_cpu = packet->cpu;
+				const bool is_instr = (packet->instruction != 0);
+				const seznec::RefillSource src = safar::refill_source_from_hit_where(static_cast<uint8_t>(packet->hit_where));
+				seznec::NeighborLookupFn neighbor_cb = [fill_cpu, asid, is_instr](uint64_t neighbor_vpn, uint64_t *out_ppn) -> bool {
+					const uint64_t pt_key = (knob_cloudsuite && !is_instr)
+					                            ? ((neighbor_vpn << 9) | (static_cast<uint64_t>(asid) & 0x1FFULL))
+					                            : neighbor_vpn;
+					return lookup_allocated_pte(fill_cpu, pt_key, out_ppn);
+				};
+				seznec_stlb.fill(vpn, packet->data, asid, src, current_core_cycle[fill_cpu], neighbor_cb, 0);
+				return;
 			} else {
 				stlb_block_fill(packet->cpu, packet->address, packet->full_addr, packet->hit_where, packet->is_non_compulsory, packet->ip);
 				return;
@@ -3290,6 +3347,17 @@ void CACHE::handle_fill()
 			}
 			return -1;
 		}
+		if (cache_type == IS_STLB && stlb_block_mode == STLB_BLOCK_SEZNEC) {
+			uint64_t vpn = 0;
+			uint16_t asid = 0;
+			extract_stlb_vpn_and_asid(packet, vpn, asid);
+			const seznec::SeznecLookupResponse resp = seznec_stlb.probe_readonly(vpn, asid);
+			if (resp.result == seznec::LookupResult::PTE_HIT) {
+				packet->data = resp.ppn;
+				return 0;
+			}
+			return -1;
+		}
 		if (cache_type == IS_STLB && (stlb_block_mode == STLB_BLOCK_DETAIL || stlb_block_mode == STLB_BLOCK_SPARSITY)) {
 			uint64_t ppn = 0;
 			if (stlb_block_lookup(packet->address, (packet->full_addr ? packet->full_addr: packet->address), &ppn)) {
@@ -3344,6 +3412,12 @@ void CACHE::handle_fill()
 				                             : inval_addr;
 				const uint16_t inv_asid = knob_cloudsuite ? static_cast<uint16_t>(inval_addr & 0x1FFULL) : 0u;
 				decoupled_stlb.invalidate_vpn(inv_vpn, inv_asid, current_core_cycle[cpu]);
+			} else if (stlb_block_mode == STLB_BLOCK_SEZNEC) {
+				const uint64_t inv_vpn = knob_cloudsuite
+				                             ? ((full_addr != 0) ? (full_addr >> LOG2_PAGE_SIZE) : (inval_addr >> 9))
+				                             : inval_addr;
+				const uint16_t inv_asid = knob_cloudsuite ? static_cast<uint16_t>(inval_addr & 0x1FFULL) : 0u;
+				seznec_stlb.invalidate_vpn(inv_vpn, inv_asid, current_core_cycle[cpu]);
 			} else {
 				stlb_block_invalidate(inval_addr, full_addr);
 			}
